@@ -2,47 +2,49 @@ import AppKit
 import Foundation
 import Darwin
 
-// 启动/关机、固件 BIN 合成 initramfs、模式与截图。
+// 启动/关机、固件选择与 GEMINI 格式校验、initramfs 合成、模式切换与截图。
 extension AppDelegate {
     var firmwareReady: Bool { selectedBIN != nil && overlayInitrd != nil }
 
     func refreshLaunchControls() {
         let external = monitorAliveAtStart && !qemu.running
         let running = qemu.running || external
-        stopButton.isEnabled = qemu.running || external
-        modePopup.isEnabled = !running
-        chooseBinButton.isEnabled = !running && !overlayBuilding
-        startButton.isEnabled = !running && !overlayBuilding && firmwareReady
+        stopButton?.isEnabled = qemu.running || external
+        modePopup?.isEnabled = !running
+        chooseBinButton?.isEnabled = !running && !overlayBuilding
+        startButton?.isEnabled = !running && !overlayBuilding && firmwareReady
+        startButton?.toolTip = startButton?.isEnabled == true ? "启动所选固件的 QEMU 模拟器" : "请先选择有效的 GEMINI 固件，并在关机状态点击"
         if !firmwareReady && !overlayBuilding && firmwareLabel != nil {
-            firmwareLabel.stringValue = "固件：未选择（必须载入 BIN 后才能开机）"
+            firmwareLabel.stringValue = "固件：未选择"
         }
         if external {
-            titleLabel.stringValue = "正在查看外部运行的 QEMU（run_mac.sh）"
-            modeLabel.stringValue = "模式：外部进程，由 run_mac.sh 决定"
+            titleLabel?.stringValue = "外部 QEMU 查看模式"
+            modeLabel?.stringValue = "模式：外部进程"
         } else if running {
-            modeLabel.stringValue = "模式：\(bootMode.title)"
+            modeLabel?.stringValue = "模式：\(bootMode.title)"
         } else if !overlayBuilding {
-            modeLabel.stringValue = "模式：\(bootMode.title)"
+            modeLabel?.stringValue = "模式：\(bootMode.title)"
         }
     }
 
     func resetForNewBoot() {
         streaming = false; shownEver = false; busy = false; previewActive = false
         previewLastIndex = -1; splashGrabbed = false; launcherDead = false
-        deadBanner.isHidden = true
-        loadingLabel.isHidden = false
-        loadingLabel.stringValue = "正在启动模拟器…\n正在装入所选固件的应用层，请稍候"
-        imageView.image = nil
-        sshReady = false
+        deadBanner?.isHidden = true
+        loadingLabel?.isHidden = false
+        loadingLabel?.stringValue = "正在启动所选固件…\n正在等待固件用户态与首帧画面"
+        imageView?.image = nil
+        controlReady = false
+        telemetry.removeAll()
+        vcuView?.reset()
         qemuReady = false
-        keyWriter.stop(); stateWriter.stop()
+        control.stop()
         lastQemuProbe = Date.distantPast
         lastConsoleCheck = Date.distantPast
         lastLogCheck = Date.distantPast
-        lastSSHCheck = Date.distantPast
         try? FileManager.default.removeItem(atPath: "/tmp/sp/log/launcher-exit")
         if !qemu.running && !monitorAliveAtStart {
-            statusLabel.stringValue = "固件已就绪，点击「开机」。"
+            statusLabel?.stringValue = "固件已就绪，点击「开机」。"
         }
     }
 
@@ -52,17 +54,18 @@ extension AppDelegate {
             return
         }
         if overlayBuilding {
-            statusLabel.stringValue = "固件 BIN 正在解包合成，请稍候…"
+            statusLabel.stringValue = "固件正在解包合成，请稍候…"
             return
         }
         guard firmwareReady, let initrd = overlayInitrd, let bin = selectedBIN else {
-            statusLabel.stringValue = "请先点击「选择固件 BIN」载入要运行的固件，再点击「开机」。"
+            statusLabel.stringValue = "请先点击「选择固件…」载入有效的 GEMINI 固件，再点击「开机」。"
             refreshLaunchControls()
             return
         }
         do {
             try qemu.start(mode: bootMode, initramfs: initrd)
             resetForNewBoot()
+            control.start()
             monitorAliveAtStart = false
             refreshLaunchControls()
             statusLabel.stringValue = "QEMU 已启动：\(bootMode.title) · 固件 \(bin.lastPathComponent)"
@@ -76,8 +79,11 @@ extension AppDelegate {
     }
 
     func stopClicked() {
+        control.stop()
+        controlReady = false
+        telemetry.removeAll()
+        vcuView?.reset()
         qemu.stop()
-        keyWriter.stop(); stateWriter.stop()
         Monitor.disconnect()
         streaming = false; busy = false
         loadingLabel.isHidden = false
@@ -89,14 +95,24 @@ extension AppDelegate {
         statusLabel.stringValue = "已停止虚拟机"
     }
 
-    func chooseBINClicked() {
+    @objc func chooseFirmwareClicked() {
         let panel = NSOpenPanel()
-        panel.title = "选择 AE5i GEMINI 固件 BIN"
-        panel.allowedFileTypes = ["bin", "BIN", "zip"]
+        panel.title = "选择 AE5i GEMINI 固件（BIN）"
+        panel.message = "仅支持带 GEMINI 头的完整固件包；选择后会立即校验文件格式与分区边界。"
+        panel.allowedFileTypes = ["bin", "BIN"]
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         if panel.runModal() == .OK, let url = panel.url {
-            prepareFirmwareBIN(url)
+            // 选择弹窗返回后立刻校验；错误直接弹窗说明原因，不进入合成流程。
+            do {
+                _ = try FirmwareOverlayBuilder.inspect(url)
+                prepareFirmwareBIN(url)
+            } catch {
+                firmwareLabel.stringValue = "固件格式校验失败：\(url.lastPathComponent)"
+                statusLabel.stringValue = "固件格式校验失败：\(error.localizedDescription)"
+                vlog("firmware validation failed file=\(url.path) error=\(error.localizedDescription)")
+                showAlert("固件格式校验失败", error.localizedDescription)
+            }
         }
     }
 
@@ -129,7 +145,7 @@ extension AppDelegate {
                     self.overlayInitrd = out
                     self.overlayBuilding = false
                     self.firmwareLabel.stringValue = "固件：\(url.lastPathComponent) · \(info.software)"
-                    self.statusLabel.stringValue = "固件应用层已就绪，点击「开机」运行所选固件"
+                    self.statusLabel.stringValue = "固件已通过校验并准备就绪，点击「开机」运行所选固件"
                     self.refreshLaunchControls()
                     self.vlog("firmware prepared bin=\(url.path) version=\(info.software) initrd=\(out.path)")
                     if ProcessInfo.processInfo.environment["AE5I_AUTOSTART"] == "1" {
@@ -145,12 +161,12 @@ extension AppDelegate {
                     self.overlayBuilding = false
                     self.selectedBIN = nil
                     self.overlayInitrd = nil
-                    self.firmwareLabel.stringValue = "固件：未选择（必须载入 BIN 后才能开机）"
+                    self.firmwareLabel.stringValue = "固件：未选择"
                     self.statusLabel.stringValue = "固件读取失败：\(error.localizedDescription)"
                     self.refreshLaunchControls()
                     self.vlog("firmware prepare failed: \(error.localizedDescription)")
                     if ProcessInfo.processInfo.environment["AE5I_AUTOSTART"] != "1" {
-                        self.showAlert("固件 BIN 不可用", error.localizedDescription)
+                        self.showAlert("固件不可用", error.localizedDescription)
                     }
                 }
             }

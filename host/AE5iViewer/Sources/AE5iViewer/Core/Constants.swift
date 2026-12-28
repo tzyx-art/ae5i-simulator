@@ -10,9 +10,15 @@ let CONSOLE_LOG = "/tmp/ae5i-console.log"
 let SHOT = "/tmp/ae5i_shot.ppm"
 let W = 1024
 let H = 600
-let PANEL_W: CGFloat = 436
-let IMG_Y: CGFloat = 100
-let TOTAL_H: CGFloat = 860
+// 主机窗口布局（1024×600 仪表画面保持车机原始分辨率）
+let WINDOW_W: CGFloat = 1480
+let WINDOW_H: CGFloat = 900
+let SCREEN_X: CGFloat = 16
+let SCREEN_Y: CGFloat = 176
+let SIDEBAR_X: CGFloat = 1056
+let SIDEBAR_Y: CGFloat = 16
+let SIDEBAR_W: CGFloat = 408
+let SIDEBAR_H: CGFloat = 872
 
 // OEM 固件自定义 QKey 码（来自 AE5Studio 的反推与实车 keymap）。
 let KEY_SET = 0x1100226

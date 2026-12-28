@@ -16,6 +16,8 @@
 #include <time.h>
 #include <sys/mman.h>
 #include <linux/fb.h>
+#include <termios.h>
+#include <poll.h>
 
 #define BINDERFS_MAX_NAME 255
 struct binderfs_device {
@@ -31,7 +33,6 @@ static int ui_mode = 0; /* 0=原厂 Launcher（默认，WS 预加载库宿主）
 /* cmdline qcfcpsim=0 关闭；=1 忠实复现原厂驱动二次 open 毒 fd+oops；=2 兼容模式（所有 open 都可用，便于验证按键/车辆数据链路） */
 static int cfcp_sim = 1;
 static int early_launcher = 1; /* cmdline qearly=0 时等开机动画结束再起 Launcher，贴近实机首帧时序 */
-static int enable_ssh = 0; /* QEMU 调试用：cmdline qssh=1 时启动 dropbear（slirp 10.0.2.15:22） */
 static int enable_carplay = 0; /* cmdline qcarplay=1 时拉起 zcarplayd（AirPlay 接收端 + MFi 就绪） */
 static int services_started = 0;
 
@@ -216,8 +217,6 @@ static void load_wait_scale(void) {
         ui_mode = atoi(p + 5);
         if (ui_mode < 0 || ui_mode > 2) ui_mode = 1;
     }
-    p = strstr(buf, "qssh=");
-    if (p) enable_ssh = atoi(p + 5) != 0;
     p = strstr(buf, "qcarplay=");
     if (p) enable_carplay = atoi(p + 9) != 0;
     p = strstr(buf, "qcfcpsim=");
@@ -265,36 +264,139 @@ static void spawn_carplayd(void) {
     run_bg("zcarplayd", script, "/tmp/sp/log/zcarplayd.log");
 }
 
-/* QEMU 调试通道：仅 qssh=1 时启用，配置 slirp 网卡并拉起只在本地 127.0.0.1 端口转发的 dropbear。 */
-static void spawn_ssh_debug(void) {
-    if (!enable_ssh) return;
-    if (access("/bin/dropbear", X_OK) != 0) {
-        logmsg("[qinit] qssh=1 but /bin/dropbear missing\n");
-        return;
+/* 串口控制通道（/dev/ttyAMA2 ↔ Host unix socket /tmp/ae5i-ser2.sock）
+ * 完全替代旧的模拟器注入 SSH(dropbear) 方案；22 端口现在只由固件自身用户态 sshd 决定。
+ * Host → guest（逐行）：
+ *   CTRL throttle=.. brake=.. gear=.. ...   → 原子写入 /tmp/sp/controls（物理输入总线）
+ *   KEY seq down|up code                    → 原子写入 /tmp/sp/ae5.key（按键注入）
+ *   TRIGGER seq plugin trigger arg...       → 原子写入 /tmp/sp/trigger（插件触发器）
+ *   PING                                    → PONG
+ * guest → Host：
+ *   READY
+ *   TELEMETRY key=value key=value ...       → /tmp/sp/telemetry.env 内容变化时推送
+ */
+static void simctl_write_atomic(const char *path, const char *data) {
+    char tmp[360];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        size_t len = strlen(data);
+        ssize_t w = write(fd, data, len);
+        (void)w;
+        close(fd);
+        rename(tmp, path);
     }
-    mkdir("/etc/dropbear", 0700);
-    pid_t p = fork();
-    if (p == 0) {
-        setsid();
-        int logfd = open("/tmp/sp/log/dropbear.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (logfd >= 0) { dup2(logfd, 1); dup2(logfd, 2); if (logfd > 2) close(logfd); }
-        int nullfd = open("/dev/null", O_RDONLY);
-        if (nullfd >= 0) { dup2(nullfd, 0); if (nullfd > 0) close(nullfd); }
-        /* QEMU user-mode 网络固定网段：guest 10.0.2.15/24，host 通过 hostfwd 访问 */
-        pid_t c = fork();
-        if (c == 0) {
-            setsid();
-            execl("/bin/busybox", "busybox", "ifconfig", "eth0", "10.0.2.15", "netmask", "255.255.255.0", "up", (char *)NULL);
-            _exit(127);
+}
+
+static void simctl_send(int fd, const char *s, size_t len) {
+    size_t off = 0;
+    int tries = 0;
+    while (off < len && tries < 20) {
+        ssize_t n = write(fd, s + off, len - off);
+        if (n > 0) { off += (size_t)n; continue; }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd;
+            pfd.fd = fd; pfd.events = POLLOUT; pfd.revents = 0;
+            if (poll(&pfd, 1, 20) <= 0) { tries++; continue; }
+            continue;
         }
-        if (c > 0) { int st; waitpid(c, &st, 0); }
-        execl("/bin/dropbear", "dropbear", "-R", "-F", "-p", "22",
-              "-P", "/tmp/sp/log/dropbear.pid", (char *)NULL);
-        _exit(127);
+        break;
     }
-    char b[128];
-    snprintf(b, sizeof b, "[qinit] started dropbear pid=%d\n", p);
-    logmsg(b);
+}
+
+static void simctl_handle_line(int fd, char *line) {
+    if (strncmp(line, "CTRL ", 5) == 0) {
+        const char *payload = line + 5;
+        char buf[2048];
+        snprintf(buf, sizeof buf, "%s\n", payload);
+        simctl_write_atomic("/tmp/sp/controls", buf);
+    } else if (strncmp(line, "KEY ", 4) == 0) {
+        const char *payload = line + 4;
+        char buf[2048];
+        snprintf(buf, sizeof buf, "%s\n", payload);
+        simctl_write_atomic("/tmp/sp/ae5.key", buf);
+    } else if (strncmp(line, "TRIGGER ", 8) == 0) {
+        const char *payload = line + 8;
+        char buf[1024];
+        snprintf(buf, sizeof buf, "%s\n", payload);
+        simctl_write_atomic("/tmp/sp/trigger", buf);
+    } else if (strcmp(line, "PING") == 0) {
+        simctl_send(fd, "PONG\n", 5);
+    }
+}
+
+static void spawn_simctl(void) {
+    pid_t p = fork();
+    if (p != 0) return;
+    setsid();
+    int fd = open("/dev/ttyAMA2", O_RDWR | O_NOCTTY);
+    if (fd < 0) _exit(1);
+    struct termios tio;
+    if (tcgetattr(fd, &tio) == 0) {
+        cfmakeraw(&tio);
+        tcsetattr(fd, TCSANOW, &tio);
+    }
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    simctl_send(fd, "READY\n", 6);
+
+    char linebuf[4096];
+    size_t linelen = 0;
+    char last_tel[8192];
+    size_t last_len = 0;
+    last_tel[0] = 0;
+    long last_tel_push_ms = 0;
+
+    for (;;) {
+        struct pollfd pfd;
+        pfd.fd = fd; pfd.events = POLLIN; pfd.revents = 0;
+        int pr = poll(&pfd, 1, 100);
+        if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
+            char buf[1024];
+            ssize_t n = read(fd, buf, sizeof buf);
+            if (n > 0) {
+                for (ssize_t i = 0; i < n; ++i) {
+                    char c = buf[i];
+                    if (c == '\r') continue;
+                    if (c == '\n') {
+                        linebuf[linelen] = 0;
+                        if (linelen > 0) simctl_handle_line(fd, linebuf);
+                        linelen = 0;
+                    } else if (linelen < sizeof(linebuf) - 1) {
+                        linebuf[linelen++] = c;
+                    }
+                }
+            }
+        }
+        /* 每 ~100ms 检查 telemetry.env 快照；发生变化且距上次推送 >=400ms 才发给 Host。
+         * ttyAMA2 为 115200 串口（约 11KB/s），全量信号约 1.3KB/条；不限速会积压、
+         * 让遥测延迟数秒，并挤占 CTRL / KEY / TRIGGER 控制命令。 */
+        struct timespec nowts;
+        clock_gettime(CLOCK_MONOTONIC, &nowts);
+        long nowms = nowts.tv_sec * 1000L + nowts.tv_nsec / 1000000L;
+        if (nowms - last_tel_push_ms >= 400) {
+            int tfd = open("/tmp/sp/telemetry.env", O_RDONLY);
+            if (tfd >= 0) {
+                char tel[8192];
+                ssize_t tn = read(tfd, tel, sizeof(tel) - 1);
+                close(tfd);
+                if (tn > 0) {
+                    tel[tn] = 0;
+                    for (ssize_t i = 0; i < tn; ++i)
+                        if (tel[i] == '\n' || tel[i] == '\r') tel[i] = ' ';
+                    if (tn != (ssize_t)last_len || memcmp(tel, last_tel, (size_t)tn) != 0) {
+                        memcpy(last_tel, tel, (size_t)tn);
+                        last_len = (size_t)tn;
+                        last_tel[tn] = 0;
+                        char out[9000];
+                        int on = snprintf(out, sizeof out, "TELEMETRY %s\n", tel);
+                        if (on > 0) simctl_send(fd, out, (size_t)on);
+                        last_tel_push_ms = nowms;
+                    }
+                }
+            }
+        }
+    }
+    _exit(0);
 }
 
 /* zui 模式：UI 极轻量，先拉起 UI 再启动原厂后台服务，保留车辆/音频/投屏硬解等能力 */
@@ -854,22 +956,15 @@ int main(void) {
         logmsg("[qinit] init done, idling\n");
     }
 
-    spawn_ssh_debug();
+    spawn_simctl();
     spawn_carplayd();
 
     {
+        /* ttyAMA1 保留为只读调试串口 shell（QEMU /tmp/ae5i-ser1.sock，Host 不依赖）。 */
         pid_t sp = fork();
         if (sp == 0) {
             setsid();
             int fd = open("/dev/ttyAMA1", O_RDWR);
-            if (fd >= 0) { dup2(fd, 0); dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
-            execl("/bin/sh", "sh", "-i", NULL);
-            _exit(1);
-        }
-        pid_t sp2 = fork();
-        if (sp2 == 0) {
-            setsid();
-            int fd = open("/dev/ttyAMA2", O_RDWR);
             if (fd >= 0) { dup2(fd, 0); dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
             execl("/bin/sh", "sh", "-i", NULL);
             _exit(1);

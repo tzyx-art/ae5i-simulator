@@ -1,100 +1,140 @@
 # 构建与打包
 
-## 1. 前置
+## 1. 依赖
 
-- macOS 12+（Apple Silicon）、Xcode Command Line Tools
-- Docker（可选；用于 guest ARM 交叉编译，容器默认名 `zlink-build`）
-- 或本机 `arm-linux-gnueabihf-gcc-12` + 目标 ARM sysroot（含 glibc/Qt 库）
-- `/Applications/UTM.app`（提供 QEMU frameworks 与 qemu 运行库）
-- Homebrew `unsquashfs`
-- `VM_DIR`：含 `zImage`、`vexpress-v2p-ca9.dtb`
-- SSH 调试私钥 `~/.ssh/ae5i_qemu_ed25519`（或 `SSH_KEY` 覆盖）
+- macOS 12+、Xcode 命令行工具（`swift`、`clang`、`codesign`、`hdiutil`、`sips`）
+- `/Applications/UTM.app`（借用 `Contents/Frameworks` 中的 QEMU framework 与 `Contents/Resources/qemu`）
+- Homebrew `unsquashfs`：`brew install squashfs`
+- 自备 `VM_DIR`：`zImage`、`vexpress-v2p-ca9.dtb`
+- 编译 guest：Docker 容器 `zlink-build`（`arm-linux-gnueabihf-gcc-12` + 目标 sysroot `/work/work/ae5i_libs/rootfs`），或本机交叉工具链并设置 `SYSROOT`
+- **不再需要 SSH 私钥 / dropbear / authorized_keys**
 
-参考 `configs/local.env.example` 设置环境变量。
+仓库不内置任何固件 BIN、内核或 initramfs；`platform/` 是模拟器平台运行支撑文件（busybox、fakeprop/ipcshim、`etc/__properties__.bin`、`etc/ae5i-sim/*.conf`），使用前请确认你对这些运行时文件拥有合法使用权。
 
-仓库不内置任何固件 BIN、内核或 initramfs；`platform/` 是模拟器的平台运行支撑文件（busybox、dropbear、fakeprop/ipcshim、SSH 公钥、`__properties__.bin`、拉丁后备字体），使用前请确认你对这些运行时文件拥有合法使用权。
-
-## 2. guest 侧编译
+## 2. 编译 guest 运行时
 
 ```bash
 ./scripts/build_guest.sh
+# 等价于在 guest/ 下用 Docker zlink-build 执行 make guest
 ```
 
-- 默认使用 Docker 容器 `zlink-build`：把 `guest/` 拷入容器编译后拷贝回 `build/guest/rootfs`。
-- 也可以 `AE5I_USE_LOCAL=1 CROSS_COMPILE=arm-linux-gnueabihf- SYSROOT=/path/to/sysroot ./scripts/build_guest.sh`。
-- 产物：
-  - `build/guest/rootfs/init`
-  - `build/guest/rootfs/usr/local/lib/libae5i_sim_core.so`
-  - `build/guest/rootfs/usr/local/lib/ae5i-sim/plugins/libae5i_sim_cfcp.so`
-  - `build/guest/rootfs/usr/local/lib/ae5i-sim/plugins/libae5i_sim_keyinject.so`
-  - `build/guest/example/libae5i_sim_example_sensor.so`（模板，不默认装入镜像）
+产物在 `build/guest/rootfs/`：
+- `init`
+- `usr/local/lib/libae5i_sim_core.so`
+- `usr/local/lib/ae5i-sim/plugins/libae5i_sim_*.so`（cfcp/switches/hall/controller/battery/thermals/abs_tcs/tpms/telemetry/iphone_notify/keyinject）
+- `triggers/*.json`（由各插件 `manifest.json` 自动生成）
 
-## 3. Host 编译
+## 3. 编译 Host（Swift）
 
 ```bash
+swift build --package-path host/AE5iViewer -c debug
 swift build --package-path host/AE5iViewer -c release
-clang -O2 -o build/tools/QEMULauncher host/tools/qemu_launcher.c
 ```
 
-Host 支持以下环境变量覆盖路径（便于开发调试）：
-
-| 变量 | 说明 |
-|---|---|
-| `AE5I_SIM_VM_DIR` | 含 `zImage`、`vexpress-v2p-ca9.dtb` 的目录 |
-| `AE5I_SIM_FRAMEWORKS_DIR` | 含 QEMU framework 与 `QEMULauncher` 的目录 |
-| `AE5I_SIM_QEMU_LAUNCHER` | QEMULauncher 可执行路径 |
-| `AE5I_SIM_QEMU_LIB_DIR` | QEMU 运行库目录（默认 `/Applications/UTM.app/Contents/Resources/qemu`） |
-| `AE5I_SIM_TOOLS_DIR` | 含 `unsquashfs` 的目录 |
-| `AE5I_FIRMWARE_BIN` | 自动载入的固件 BIN 路径 |
-| `AE5I_AUTOSTART=1` | 载入后自动开机 |
-| `AE5I_BOOT_MODE=1\|2` | 1=真实固件模式，2=假数据模式 |
-| `AE5I_SELFTEST=1` | 等待真实 UI 首帧后自动执行按键/油门/倒车自测 |
-
-## 4. 打包 APP 与 DMG
+调试二进制运行需显式指定虚拟机目录与 QEMULauncher：
 
 ```bash
-export VM_DIR=/path/to/vm
-export SSH_KEY="$HOME/.ssh/ae5i_qemu_ed25519"
+AE5I_SIM_VM_DIR=/path/to/AE5I_QEMU_Mac \
+AE5I_SIM_QEMU_LAUNCHER=$PWD/build/tools/QEMULauncher \
+AE5I_FIRMWARE_BIN=/path/to/firmware.BIN \
+AE5I_AUTOSTART=1 AE5I_BOOT_MODE=2 \
+host/AE5iViewer/.build/debug/AE5iViewer
+```
+
+（`build/tools/QEMULauncher` 由 `package_dmg.sh` 或 `clang -O2 -o build/tools/QEMULauncher host/tools/qemu_launcher.c` 生成。）
+
+## 4. 一条命令打包 APP + DMG
+
+```bash
+export VM_DIR=/path/to/vm            # 含 zImage、vexpress-v2p-ca9.dtb
+export UTM_CONTENTS=/Applications/UTM.app/Contents
+export UNSQUASHFS=/opt/homebrew/bin/unsquashfs
 ./scripts/package_dmg.sh
 ```
 
-输出：`dist/AE5i 模拟器.app`、`dist/AE5i-Simulator-macOS-arm64.dmg`。
+脚本步骤：
+1. `scripts/build_guest.sh` 编译 guest 运行时
+2. `swift build -c release` 编译 Host
+3. 拷贝 `platform/` 到 staging（剔除任何残留 dropbear/root 文件）
+4. 组装 `dist/AE5i 模拟器.app`：Host 二进制、Info.plist、AppIcon.icns、QEMULauncher、UTM QEMU frameworks、仅 `zImage`+DTB、`Resources/qemu`、`Resources/sim-runtime`（init/core/plugins/triggers）、`Resources/platform`（含 `etc/ae5i-sim` 配置）、`unsquashfs` 及 dylib
+5. ad-hoc 签名并校验
+6. 生成 `dist/AE5i-Simulator-macOS-arm64.dmg`（含车图标与 Applications 快捷方式）
 
-打包脚本步骤（7 步）：
-1. 编译 guest（`scripts/build_guest.sh`）。
-2. 编译 Swift Host（SwiftPM release）。
-3. 准备平台运行文件与 `authorized_keys`（由 `SSH_KEY` 公钥生成）。
-4. 组装 `.app`：Swift 可执行文件、Info.plist、2D 冰蓝车图标、`QEMULauncher`、UTM 的 24 个 QEMU framework、仅 `zImage`/DTB、qemu 运行库、`sim-runtime`、`platform`、`unsquashfs` 及依赖 dylib、调试 SSH 私钥。
-5. ad-hoc `codesign --deep` 并校验。
-6. 准备 DMG 内容（`/Applications` 快捷方式与卷图标）。
-7. 生成 UDZO DMG。
+产物不含任何固件 BIN、initramfs、bootanim_preview 或模拟器注入 SSH。
 
-APP 内**不含任何固件 BIN 或 initramfs**；initramfs 在运行时由用户选择的 BIN 解包合成。
+## 5. 运行时路径与环境变量
 
-## 5. 启动参数（调试用）
+| 变量 | 用途 |
+|---|---|
+| `AE5I_SIM_VM_DIR` | 覆盖 VM 目录（zImage/DTB，开发期也用于找 bootanim_preview） |
+| `AE5I_SIM_RUNTIME_DIR` | 覆盖模拟器运行时（init/core/plugins/triggers） |
+| `AE5I_SIM_PLATFORM_DIR` | 覆盖平台文件目录 |
+| `AE5I_SIM_QEMU_LAUNCHER` | 覆盖 QEMULauncher 路径 |
+| `AE5I_SIM_QEMU_LIB_DIR` | 覆盖 QEMU 动态库目录 |
+| `AE5I_SIM_FRAMEWORKS_DIR` | 覆盖 QEMU framework 目录 |
+| `AE5I_SIM_TOOLS_DIR` | 覆盖 unsquashfs 目录 |
+| `AE5I_FIRMWARE_BIN` | 启动时自动准备并加载固件 |
+| `AE5I_AUTOSTART=1` | 固件准备完成后自动开机 |
+| `AE5I_BOOT_MODE=1\|2` | 1=真实固件（原样，含缺陷）；2=假数据（模拟底层硬件数据） |
+| `AE5I_SELFTEST=1` | 自动测试：解 P → 油门 60% → 截图 → 按键 → 触发器 → 长按降档倒车 R → 松手恢复 |
+| `AE5I_START_TAB=vcu` | 启动后直接切到「控制器 · VCU」页 |
 
-QEMU 参数由 `Core/QEMUController.swift` 生成，核心为：
+## 6. 自测与验收
+
+```bash
+rm -f /tmp/selftest_*.png
+AE5I_SIM_VM_DIR=/path/to/AE5I_QEMU_Mac \
+AE5I_SIM_QEMU_LAUNCHER=$PWD/build/tools/QEMULauncher \
+AE5I_FIRMWARE_BIN=/path/to/WS.2.81_qt_ui_assets.BIN \
+AE5I_AUTOSTART=1 AE5I_SELFTEST=1 AE5I_BOOT_MODE=2 \
+host/AE5iViewer/.build/debug/AE5iViewer > /tmp/selftest.log 2>&1 &
+sleep 45
+```
+
+日志应包含：
+- `started qemu mode=2 ...`
+- `sim control connected (serial ttyAMA2)`
+- `boot preview start frames=19` → `first_frame -> live streaming`
+- `selftest ready controlReady=true streaming=true`
+- `selftest telemetry speed=... power=... voltage=... current=...`
+- `selftest trigger telemetry phone_notify=1.00`
+- `selftest long-press gear=5 expect=5` → `selftest release gear=2 expect=2`
+
+生成 `/tmp/selftest_throttle.png`（油门后仪表显示速度/功率）、`/tmp/selftest_key.png`（按键切页）、`/tmp/selftest_reverse.png`（倒车 R）。
+
+## 7. QEMU 启动参数要点
 
 ```
 -M vexpress-a9 -cpu cortex-a9 -smp 1 -m 512M
--kernel zImage -dtb vexpress-v2p-ca9.dtb -initrd <合成后的 initramfs.cpio>
--append "console=ttyAMA0,115200 root=/dev/ram rdinit=/init ... qssh=1 qzui=0 qearly=0 qcfcpsim=<1|2>"
+-kernel zImage -dtb vexpress-v2p-ca9.dtb -initrd <合成 initramfs>
+-append "console=ttyAMA0,115200 root=/dev/ram rdinit=/init ... qwait_scale=0 quiet loglevel=0 qzui=0 qearly=0 qcfcpsim=<1|2>"
 -icount shift=0,align=off,sleep=off -display none
+-monitor unix:/tmp/ae5i-mon.sock  -monitor unix:/tmp/ae5i-view.sock
+-serial file:/tmp/ae5i-console.log       # ttyAMA0 内核/控制台日志
+-serial unix:/tmp/ae5i-ser1.sock         # ttyAMA1 调试 shell
+-serial unix:/tmp/ae5i-ser2.sock         # ttyAMA2 simctl 控制/遥测（Host SimControlClient）
 -net nic,model=lan9118 -net user,hostfwd=tcp:127.0.0.1:2222-:22
+-device virtio-rng-device
 ```
 
-`qcfcpsim=1` 对应真实固件模式（复现原厂二次 open 毒 fd），`qcfcpsim=2` 对应假数据模式（兼容交互）。
+不再传 `qssh=1`，不再注入 dropbear。2222 只是 QEMU 用户网转发：固件用户态自带 sshd 时才能连；若固件自带 sshd，可用 `ssh -p 2222 root@127.0.0.1` 调试（密码/密钥由固件决定）。
 
-## 6. 自测与日志
+## 8. 修改默认硬件参数
 
-- 应用内「截屏 PNG」可保存当前仪表画面到桌面；`AE5I_SELFTEST=1` 自动保存 `/tmp/selftest_{throttle,key,reverse}.png`。
-- 通过 SSH 查看 guest：
-  ```bash
-  ssh -i ~/.ssh/ae5i_qemu_ed25519 -p 2222 -o StrictHostKeyChecking=no \
-      -o UserKnownHostsFile=/dev/null root@127.0.0.1 \
-      'ls -l /tmp/sp/log; cat /tmp/sp/log/ae5i-sim-core.log; tail -n 50 /tmp/sp/log/cfcp-driver-sim.log; tail -n 30 /tmp/sp/log/keyinject.log'
-  ```
-- 常见日志：
-  - `/tmp/sp/media/flash/userdata/zlink/zui2.log`（zlink qt-ui 固件自身日志）
-  - `/tmp/sp/log/launcher.log`、`/tmp/sp/log/cfcp-driver-sim.log`、`/tmp/sp/log/keyinject.log`
-- `AE5I_SIM_DISABLE=cfcp` 可用于对照验证；`AE5_CFCP_SIM=1` 用于复现原厂毒 fd 卡死问题。
+编辑 `platform/etc/ae5i-sim/` 下配置后重新打包：
+- `battery.conf`：初始 SOC / 续航 / 容量 / 温度 / 内阻
+- `thermals.conf`：环境 / 电机 / 控制器温度
+- `abs_tcs.conf`：ABS/TCS 存在与故障/关闭
+- `tpms.conf`：前后胎压 kPa、胎温 ℃、状态
+- `hall.conf`：霍尔电压范围与滤波
+- `controller.conf`：各档位限速/功率等
+
+运行时临时覆盖：在 guest 的 `/tmp/sp/config/<id>.conf` 放同名配置（例如通过外部调试串口写入）。
+
+## 9. 新增插件/触发器
+
+见 [driver-plugin-api.md](driver-plugin-api.md)。简表：
+- 插件源码：`guest/plugins/<id>/<name>_plugin.c`
+- 默认配置：`platform/etc/ae5i-sim/<id>.conf`
+- 触发器按钮：`guest/plugins/<id>/manifest.json`
+- 构建列表：`guest/Makefile` 的 `PLUGINS`

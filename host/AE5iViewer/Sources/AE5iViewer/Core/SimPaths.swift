@@ -11,6 +11,12 @@ struct SimPaths {
         guard let v = ProcessInfo.processInfo.environment[key], !v.isEmpty else { return nil }
         return v
     }
+    private static var repoRoot: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+    }
     static var vmDir: URL {
         if let v = envPath("AE5I_SIM_VM_DIR") { return URL(fileURLWithPath: v) }
         let res = resourceDir
@@ -18,28 +24,25 @@ struct SimPaths {
         if fm.fileExists(atPath: sub.appendingPathComponent("zImage").path) { return sub }
         return res
     }
-    /// 纯模拟器运行时（init + libae5i_sim_core + 插件），不包含任何固件应用层。
+    /// 纯模拟器运行时（init + libae5i_sim_core + 插件 + triggers），不包含任何固件应用层。
     static var runtimeDir: URL {
         if let v = envPath("AE5I_SIM_RUNTIME_DIR") { return URL(fileURLWithPath: v) }
         let res = resourceDir.appendingPathComponent("sim-runtime")
         if fm.fileExists(atPath: res.appendingPathComponent("init").path) { return res }
-        // 开发环境回退到仓库 build/guest/rootfs
-        let repo = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent()
-        return repo.appendingPathComponent("build/guest/rootfs")
+        return repoRoot.appendingPathComponent("build/guest/rootfs")
     }
-    /// 模拟器平台文件（dropbear / fakeprop / ipcshim / authorized_keys），同样不包含固件应用层。
+    /// 模拟器平台文件（fakeprop / ipcshim / etc/ae5i-sim 插件默认配置），不包含固件应用层，也不含模拟器注入 SSH。
     static var platformDir: URL {
         if let v = envPath("AE5I_SIM_PLATFORM_DIR") { return URL(fileURLWithPath: v) }
         let res = resourceDir.appendingPathComponent("platform")
-        if fm.fileExists(atPath: res.appendingPathComponent("bin/dropbear").path) { return res }
-        let repo = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent()
-        return repo.appendingPathComponent("platform")
+        if fm.fileExists(atPath: res.appendingPathComponent("etc/__properties__.bin").path) { return res }
+        return repoRoot.appendingPathComponent("platform")
+    }
+    /// 插件触发器按钮清单（由 guest/plugins/*/manifest.json 构建时复制到 triggers/）。
+    static var triggersDir: URL {
+        let r = runtimeDir.appendingPathComponent("triggers")
+        if fm.fileExists(atPath: r.path) { return r }
+        return resourceDir.appendingPathComponent("sim-runtime/triggers")
     }
     static var appIconPath: String {
         let res = resourceDir.appendingPathComponent("AppIcon.icns").path
@@ -80,16 +83,4 @@ struct SimPaths {
         try? fm.createDirectory(at: d, withIntermediateDirectories: true)
         return d
     }
-    static var sshKeyPath: String {
-        let saved = appSupportDir.appendingPathComponent("sim_ed25519")
-        if fm.fileExists(atPath: saved.path) { return saved.path }
-        let bundled = resourceDir.appendingPathComponent("sim_ed25519")
-        if fm.fileExists(atPath: bundled.path) {
-            try? fm.copyItem(at: bundled, to: saved)
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: saved.path)
-            if fm.fileExists(atPath: saved.path) { return saved.path }
-        }
-        return NSHomeDirectory() + "/.ssh/ae5i_qemu_ed25519"
-    }
 }
-

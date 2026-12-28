@@ -25,41 +25,41 @@ SYS_LIBS := $(SYSROOT)/libdl.so.2 $(SYSROOT)/libpthread.so.0 $(SYSROOT)/libgcc_s
 
 CORE_SO := $(OUT)/usr/local/lib/libae5i_sim_core.so
 PLUGIN_DIR := $(OUT)/usr/local/lib/ae5i-sim/plugins
-CFCP_SO := $(PLUGIN_DIR)/libae5i_sim_cfcp.so
-KEY_SO := $(PLUGIN_DIR)/libae5i_sim_keyinject.so
 INIT_BIN := $(OUT)/init
 
-.PHONY: all guest example clean
+# 解耦的硬件域插件：每个 .so 独立模拟真实硬件/传感器/协议桥，可单独增删。
+PLUGINS := cfcp switches hall controller battery thermals abs_tcs tpms telemetry iphone_notify keyinject
+PLUGIN_SOS := $(addprefix $(PLUGIN_DIR)/libae5i_sim_,$(addsuffix .so,$(PLUGINS)))
+MANIFESTS := $(wildcard plugins/*/manifest.json)
+
+.PHONY: all guest example clean manifests
 
 all: guest
 
-guest: $(INIT_BIN) $(CORE_SO) $(CFCP_SO) $(KEY_SO)
+guest: $(INIT_BIN) $(CORE_SO) $(PLUGIN_SOS) manifests
 
 $(BUILD):
 	mkdir -p $(BUILD)/obj
 
-$(OUT)/usr/local/lib $(PLUGIN_DIR):
+$(OUT)/usr/local/lib $(PLUGIN_DIR) $(OUT)/triggers:
 	mkdir -p $@
 
 $(BUILD)/obj/%.o: core/%.c include/ae5i_sim_plugin.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/obj/cfcp_plugin.o: plugins/cfcp/cfcp_plugin.c include/ae5i_sim_plugin.h | $(BUILD)
+$(BUILD)/obj/%_plugin.o: plugins/%/*_plugin.c include/ae5i_sim_plugin.h include/sim_common.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/obj/keyinject_plugin.o: plugins/keyinject/keyinject_plugin.c include/ae5i_sim_plugin.h | $(BUILD)
-	$(CC) $(CFLAGS) -c $< -o $@
+manifests: $(MANIFESTS) | $(OUT)/triggers
+	@rm -f $(OUT)/triggers/*.json
+	@for f in $(MANIFESTS); do id=$$(basename "$$(dirname "$$f")"); cp "$$f" "$(OUT)/triggers/$$id.json"; done
 
 $(CORE_SO): $(BUILD)/obj/ae5i_sim_core.o | $(OUT)/usr/local/lib
 	$(LD) -shared -z defs -s -soname libae5i_sim_core.so -o $@ \
 	  $(CRTBEGIN) $< $(CRTEND) $(SYS_LIBS)
 
-$(CFCP_SO): $(BUILD)/obj/cfcp_plugin.o | $(PLUGIN_DIR)
-	$(LD) -shared -z defs -s -soname libae5i_sim_cfcp.so -o $@ \
-	  $(CRTBEGIN) $< $(CRTEND) $(SYS_LIBS)
-
-$(KEY_SO): $(BUILD)/obj/keyinject_plugin.o | $(PLUGIN_DIR)
-	$(LD) -shared -z defs -s -soname libae5i_sim_keyinject.so -o $@ \
+$(PLUGIN_DIR)/libae5i_sim_%.so: $(BUILD)/obj/%_plugin.o | $(PLUGIN_DIR)
+	$(LD) -shared -z defs -s -soname libae5i_sim_$*.so -o $@ \
 	  $(CRTBEGIN) $< $(CRTEND) $(SYS_LIBS)
 
 $(INIT_BIN): init/init.c | $(BUILD)

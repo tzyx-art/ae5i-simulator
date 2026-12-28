@@ -201,7 +201,7 @@ static int keyinject_plugin_start(void) {
     return 0;
 }
 
-static const ae5i_sim_plugin_v1_t g_keyinject_plugin = {
+static const ae5i_sim_plugin_t g_keyinject_plugin = {
     .abi_version = AE5I_SIM_PLUGIN_ABI_VERSION,
     .id = "keyinject",
     .version = "1.0.0",

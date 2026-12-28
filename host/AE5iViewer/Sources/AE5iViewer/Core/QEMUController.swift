@@ -13,7 +13,7 @@ final class QEMUController {
             try? fm.removeItem(atPath: p)
         }
         try? fm.removeItem(atPath: CONSOLE_LOG)
-        // 运行目录：/tmp/sp 是 guest 内部软链接目标；Host 侧只通过 SSH 写入。
+        // Host 控制/遥测走串口 2（ttyAMA2 ↔ /tmp/ae5i-ser2.sock），不再注入 SSH/dropbear。
         let launcher = SimPaths.qemuLauncher
         let qemu = SimPaths.qemuBinaryInFramework
         let vm = SimPaths.vmDir
@@ -29,7 +29,7 @@ final class QEMUController {
               fm.fileExists(atPath: initramfs.path) else {
             throw NSError(domain: "AE5i", code: 3, userInfo: [NSLocalizedDescriptionKey: "虚拟机内核/DTB/initramfs 不完整"])
         }
-        let append = "console=ttyAMA0,115200 root=/dev/ram rdinit=/init printk.time=1 qwait_scale=0 quiet loglevel=0 qzui=0 qssh=1 qearly=0 qcfcpsim=\(mode.sim)"
+        let append = "console=ttyAMA0,115200 root=/dev/ram rdinit=/init printk.time=1 qwait_scale=0 quiet loglevel=0 qzui=0 qearly=0 qcfcpsim=\(mode.sim)"
         let p = Process()
         p.executableURL = URL(fileURLWithPath: launcher)
         p.arguments = [qemu, "-L", SimPaths.qemuLibDir, "-M", "vexpress-a9", "-cpu", "cortex-a9",
@@ -42,6 +42,8 @@ final class QEMUController {
                        "-serial", "file:\(CONSOLE_LOG)",
                        "-serial", "unix:/tmp/ae5i-ser1.sock,server=on,wait=off",
                        "-serial", "unix:/tmp/ae5i-ser2.sock,server=on,wait=off",
+                       // 仅提供网卡；22 端口完全由固件用户态 sshd 决定，模拟器不再注入 SSH 服务。
+                       // 若固件自身启动 sshd，可从 Host 用 127.0.0.1:2222 连接。
                        "-net", "nic,model=lan9118", "-net", "user,hostfwd=tcp:127.0.0.1:2222-:22",
                        "-device", "virtio-rng-device"]
         var env = ProcessInfo.processInfo.environment

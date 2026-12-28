@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "id": "iphone_notify",
+  "title": "iPhone 通知",
+  "description": "个性化固件触发器范例：模拟 iPhone 通知/来电事件，插件 on_trigger 可替换为固件私有接口桥接。",
+  "triggers": [
+    { "id": "notify", "label": "模拟通知", "arg": "微信: 新消息" },
+    { "id": "call", "label": "模拟来电", "arg": "138****0000" },
+    { "id": "hangup", "label": "清除/挂断", "arg": "" }
+  ]
+}

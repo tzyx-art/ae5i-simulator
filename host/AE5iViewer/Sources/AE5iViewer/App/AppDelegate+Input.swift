@@ -1,15 +1,15 @@
 import AppKit
 import Foundation
 
-// OEM QKey 注入、档位/倒车/启动解 P/油门/左右刹车/灯光与车辆状态控制。
+// OEM QKey 注入、档位/倒车/启动解 P/油门/左右刹车/灯光、物理输入总线与插件触发器。
 extension AppDelegate {
-    // MARK: - 按键注入
+    // MARK: - 按键注入（串口控制通道 KEY → /tmp/sp/ae5.key）
 
     func injectKey(_ key: Int, mode: Int, hold: Int = 0) {
         keySeq &+= 1
-        let line = "\(keySeq) \(key) \(mode) \(hold)"
-        if !keyWriter.send(line) {
-            statusLabel.stringValue = "SSH 未就绪，按键未发送（等待模拟器启动）"
+        let line = "KEY \(keySeq) \(key) \(mode) \(hold)"
+        guard controlReady, control.send(line) else {
+            statusLabel.stringValue = "控制通道未就绪，按键未发送（等待固件初始化 / 串口连接）"
             return
         }
         statusLabel.stringValue = String(format: "注入 QKey 0x%x mode=%d hold=%d", key, mode, hold)
@@ -83,7 +83,6 @@ extension AppDelegate {
         }
     }
 
-    /// 右手「启动（解除 P 档）」：上电 P 档时进入默认街道 D；已在行进档位时保持当前档位。
     @objc func startOrReleasePark() {
         if gearBeforeReverse != nil { return }
         if gearState == 0 {
@@ -210,15 +209,13 @@ extension AppDelegate {
     @objc func rightBrakeDown() { setBrake(left: false, on: true) }
     @objc func rightBrakeUp() { setBrake(left: false, on: false) }
 
-    // MARK: - 其他车辆状态
+    // MARK: - 物理输入总线（串口 CTRL → /tmp/sp/controls）
 
     func pushStateNow() {
-        let order = ["throttle", "brake", "battery", "bms", "range", "gear", "drive_mode",
-                     "voltage", "current", "motor_temp", "battery_temp", "odo", "trip",
-                     "trip_h", "trip_min", "auto_hold", "big_light", "pos_light",
-                     "high_beam", "turn_left", "turn_right", "hazard", "ready", "tcs", "auto_lamp"]
-        let line = order.compactMap { k in state[k].map { "\(k)=\($0)" } }.joined(separator: " ")
-        _ = stateWriter.send(line)
+        let order = ["throttle", "brake", "gear", "drive_mode", "auto_hold", "big_light", "pos_light",
+                     "high_beam", "turn_left", "turn_right", "hazard", "ready", "auto_lamp"]
+        let line = "CTRL " + order.compactMap { k in state[k].map { "\(k)=\($0)" } }.joined(separator: " ")
+        _ = control.send(line)
     }
 
     func scheduleStatePush() {
@@ -231,19 +228,19 @@ extension AppDelegate {
         }
     }
 
-    @objc func batteryChanged() {
-        let v = Int(round(batterySlider.doubleValue))
-        state["battery"] = "\(v)"; state["bms"] = "\(v)"
-        batteryLabel.stringValue = "电量 \(v) %"
-        scheduleStatePush()
+    // MARK: - 插件触发器（manifest.json 动态按钮 → TRIGGER → 插件 on_trigger）
+
+    func sendTrigger(manifestID: String, triggerID: String, arg: String, label: String) {
+        triggerSeq &+= 1
+        let line = "TRIGGER \(triggerSeq) \(manifestID) \(triggerID) \(arg)"
+        guard controlReady, control.send(line) else {
+            statusLabel.stringValue = "控制通道未就绪，触发器未发送：\(label)"
+            return
+        }
+        statusLabel.stringValue = "插件触发器 → \(label)（插件 \(manifestID).\(triggerID)）"
     }
 
-    @objc func rangeChanged() {
-        let v = Int(round(rangeSlider.doubleValue))
-        state["range"] = "\(v)"
-        rangeLabel.stringValue = "续航 \(v) km"
-        scheduleStatePush()
-    }
+    // MARK: - 灯光
 
     func refreshLampButtons() {
         func set(_ key: String, _ on: Bool, _ title: String, _ onColor: NSColor, _ offColor: NSColor) {
@@ -252,11 +249,12 @@ extension AppDelegate {
         }
         let high = state["high_beam"] == "1"
         let low = state["big_light"] == "1" && !high
-        set("high_beam", high, "远光", rgb(202, 138, 4), rgb(100, 116, 139))
-        set("low_beam", low, "近光", rgb(180, 133, 42), rgb(100, 116, 139))
-        set("hazard", state["hazard"] == "1", "双闪", rgb(220, 38, 38), rgb(100, 116, 139))
-        set("turn_left", state["turn_left"] == "1", "左转向灯", rgb(217, 119, 6), rgb(100, 116, 139))
-        set("turn_right", state["turn_right"] == "1", "右转向灯", rgb(217, 119, 6), rgb(100, 116, 139))
+        // 未点亮时也保留各自的深色底，不再统一变灰融进背景。
+        set("high_beam", high, "远光", rgb(245, 158, 11), rgb(105, 72, 18))
+        set("low_beam", low, "近光", rgb(234, 179, 8), rgb(102, 86, 16))
+        set("hazard", state["hazard"] == "1", "双闪", rgb(239, 68, 68), rgb(116, 34, 48))
+        set("turn_left", state["turn_left"] == "1", "左转向灯", rgb(234, 88, 12), rgb(112, 78, 24))
+        set("turn_right", state["turn_right"] == "1", "右转向灯", rgb(234, 88, 12), rgb(112, 78, 24))
     }
 
     /// 远光/近光按真实开关逻辑：远光需近光点亮；近光点亮时关闭远光。

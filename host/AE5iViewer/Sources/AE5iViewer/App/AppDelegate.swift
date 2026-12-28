@@ -5,6 +5,7 @@ import Darwin
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var window: KeyWindow!
     var imageView: NSImageView!
+    var vcuView: VcuDashboardView!
     var loadingLabel: NSTextField!
     var statusLabel: NSTextField!
     var connLabel: NSTextField!
@@ -12,11 +13,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var deadBanner: NSTextField!
     var titleLabel: NSTextField!
     var modeLabel: NSTextField!
+    var tabControl: NSSegmentedControl!
+    var sidebarScroll: NSScrollView!
 
-    var startButton: PadButton!
-    var stopButton: PadButton!
-    var shotButton: PadButton!
-    var chooseBinButton: PadButton!
+    var startButton: ClosureButton!
+    var stopButton: ClosureButton!
+    var shotButton: ClosureButton!
+    var chooseBinButton: ClosureButton!
     var firmwareLabel: NSTextField!
     var modePopup: NSPopUpButton!
 
@@ -29,10 +32,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var gearHintLabel: NSTextField!
     var gearUpButton: PadButton!
     var gearDownButton: PadButton!
-    var batteryLabel: NSTextField!
-    var batterySlider: NSSlider!
-    var rangeLabel: NSTextField!
-    var rangeSlider: NSSlider!
     var lampButtons: [String: PadButton] = [:]
 
     var timer: Timer?
@@ -47,8 +46,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var initialLog = ""
     var lastLogCheck = Date.distantPast
     var lastConsoleCheck = Date.distantPast
-    var lastSSHCheck = Date.distantPast
-    var sshReady = false
     var launcherDead = false
     var qemuReady = false
     var bootMode: BootMode = .realFirmware
@@ -61,8 +58,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var previewLastIndex = -1
     var previewLoading = false
     var lastQemuProbe = Date.distantPast
+    var lastFrameReadAt = Date.distantPast
 
     var qemu = QEMUController()
+
+    // 串口控制通道（ttyAMA2 ↔ /tmp/ae5i-ser2.sock）：按键/车辆输入/触发器/遥测，不再注入 SSH。
+    var control = SimControlClient()
+    var controlReady = false
+    var telemetry: [String: String] = [:]
+    var triggerSeq: UInt32 = 0
 
     // 档位模型：原车右手档位 +/-，排序 A → 经济 → 街道 → 运动；倒车 R 为临时态。
     let gearOrder = [4, 1, 2, 3]
@@ -75,28 +79,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var leftBrakeOn = false
     var rightBrakeOn = false
 
-    // 按键与车辆状态通道（guest 上由 libae5_keyinject / libcfcp_driver_sim 读取）
-    lazy var keyWriter = PersistentSSHWriter(
-        name: "key",
-        remoteCommand: #"while IFS= read -r line; do printf '%s\n' "$line" > /tmp/sp/ae5.key.tmp && mv -f /tmp/sp/ae5.key.tmp /tmp/sp/ae5.key; done"#)
-    lazy var stateWriter = PersistentSSHWriter(
-        name: "state",
-        remoteCommand: #"while IFS= read -r line; do printf '%s\n' "$line" > /tmp/sp/cfcp_state.tmp && mv -f /tmp/sp/cfcp_state.tmp /tmp/sp/cfcp_state; done"#)
     var keySeq: UInt32 = 1
+    // Host 只产生真实物理输入（开关/霍尔油门/刹车/档位/灯光）；电池/温度/ABS/TPMS 等由独立插件模型产生。
     var state: [String: String] = [
-        "throttle": "0", "brake": "0",
-        "battery": "76", "bms": "76", "range": "128", "gear": "0", "drive_mode": "1",
-        "voltage": "720", "current": "50", "motor_temp": "41", "battery_temp": "32",
-        "odo": "2609000", "trip": "100", "trip_h": "0", "trip_min": "25",
+        "throttle": "0", "brake": "0", "gear": "0", "drive_mode": "1",
         "auto_hold": "0", "big_light": "1", "pos_light": "1",
         "high_beam": "0", "turn_left": "0", "turn_right": "0", "hazard": "0",
-        "ready": "2", "tcs": "1", "auto_lamp": "1",
+        "ready": "2", "auto_lamp": "1",
     ]
     var statePushPending = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         signal(SIGPIPE, SIG_IGN)
+        NSApp.setActivationPolicy(.regular)
         buildUI()
+        if ProcessInfo.processInfo.environment["AE5I_START_TAB"] == "vcu" {
+            tabControl.selectedSegment = 1
+            tabChanged()
+        }
+        control.onConnected = { [weak self] in
+            guard let self = self else { return }
+            self.controlReady = true
+            self.connLabel.stringValue = "控制通道：已连接（串口 · 按键 / 车辆输入 / 遥测）"
+            self.connLabel.textColor = rgb(74, 222, 128)
+            self.pushStateNow()
+            self.vlog("sim control connected (serial ttyAMA2)")
+        }
+        control.onDisconnected = { [weak self] in
+            guard let self = self else { return }
+            self.controlReady = false
+            self.connLabel.stringValue = "控制通道：已断开，等待重连…"
+            self.connLabel.textColor = rgb(245, 184, 88)
+            self.vlog("sim control disconnected")
+        }
+        control.onTelemetry = { [weak self] dict in
+            guard let self = self else { return }
+            self.telemetry = dict
+            self.vcuView.update(dict)
+        }
         loadPreviewImages()
         monitorAliveAtStart = Monitor.probe()
         initialLog = readBootLog()
@@ -125,7 +145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        keyWriter.stop(); stateWriter.stop()
+        control.stop()
         qemu.stop()
     }
 
@@ -133,5 +153,4 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         print("[viewer] \(String(format: "%.3f", Date().timeIntervalSince1970)) \(s)")
         fflush(stdout)
     }
-
 }

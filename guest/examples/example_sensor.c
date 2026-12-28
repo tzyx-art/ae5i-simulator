@@ -83,7 +83,7 @@ static const ae5i_device_ops_t g_example_devices[] = {
     },
 };
 
-static const ae5i_sim_plugin_v1_t g_example_plugin = {
+static const ae5i_sim_plugin_t g_example_plugin = {
     .abi_version = AE5I_SIM_PLUGIN_ABI_VERSION,
     .id = "example-sensor",
     .version = "1.0.0",

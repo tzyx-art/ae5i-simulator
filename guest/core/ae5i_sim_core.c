@@ -34,7 +34,7 @@
 
 typedef struct {
     void *handle;
-    const ae5i_sim_plugin_v1_t *desc;
+    const ae5i_sim_plugin_t *desc;
     int started;
 } loaded_plugin_t;
 
@@ -63,6 +63,121 @@ static char g_state_dir[256] = "/tmp/sp";
 static char g_log_dir[320] = "/tmp/sp/log";
 static char g_plugin_dir[256] = "/usr/local/lib/ae5i-sim/plugins";
 static ae5i_sim_host_t g_host;
+
+/* ---- v2: 进程内命名信号注册表 ---- */
+#define MAX_SIGNALS 192
+typedef struct {
+    char name[72];
+    double value;
+} sim_signal_t;
+static sim_signal_t g_signals[MAX_SIGNALS];
+static size_t g_nsignals;
+static pthread_mutex_t g_signal_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void core_signal_set(const char *name, double value) {
+    if (!name || !*name) return;
+    pthread_mutex_lock(&g_signal_lock);
+    for (size_t i = 0; i < g_nsignals; ++i) {
+        if (strcmp(g_signals[i].name, name) == 0) {
+            g_signals[i].value = value;
+            pthread_mutex_unlock(&g_signal_lock);
+            return;
+        }
+    }
+    if (g_nsignals < MAX_SIGNALS) {
+        snprintf(g_signals[g_nsignals].name, sizeof g_signals[g_nsignals].name, "%s", name);
+        g_signals[g_nsignals].value = value;
+        g_nsignals++;
+    }
+    pthread_mutex_unlock(&g_signal_lock);
+}
+
+static double core_signal_get(const char *name, double fallback) {
+    if (!name) return fallback;
+    double v = fallback;
+    pthread_mutex_lock(&g_signal_lock);
+    for (size_t i = 0; i < g_nsignals; ++i) {
+        if (strcmp(g_signals[i].name, name) == 0) { v = g_signals[i].value; break; }
+    }
+    pthread_mutex_unlock(&g_signal_lock);
+    return v;
+}
+
+static int core_signal_has(const char *name) {
+    if (!name) return 0;
+    int found = 0;
+    pthread_mutex_lock(&g_signal_lock);
+    for (size_t i = 0; i < g_nsignals; ++i) {
+        if (strcmp(g_signals[i].name, name) == 0) { found = 1; break; }
+    }
+    pthread_mutex_unlock(&g_signal_lock);
+    return found;
+}
+
+static size_t core_signal_count(void) {
+    pthread_mutex_lock(&g_signal_lock);
+    size_t n = g_nsignals;
+    pthread_mutex_unlock(&g_signal_lock);
+    return n;
+}
+
+static const char *core_signal_name(size_t index) {
+    const char *n = NULL;
+    pthread_mutex_lock(&g_signal_lock);
+    if (index < g_nsignals) n = g_signals[index].name;
+    pthread_mutex_unlock(&g_signal_lock);
+    return n;
+}
+
+static double core_signal_value(size_t index) {
+    double v = 0.0;
+    pthread_mutex_lock(&g_signal_lock);
+    if (index < g_nsignals) v = g_signals[index].value;
+    pthread_mutex_unlock(&g_signal_lock);
+    return v;
+}
+
+/* ---- v2: 插件配置读取（raw syscall，避免触发自身 LD_PRELOAD 拦截） ---- */
+static int config_lookup_file(const char *path, const char *key, double *out) {
+    long fd = syscall(SYS_openat, AT_FDCWD, path, O_RDONLY, 0);
+    if (fd < 0) return 0;
+    char buf[2048];
+    long n = syscall(SYS_read, (int)fd, buf, sizeof buf - 1);
+    syscall(SYS_close, (int)fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    char *save = NULL;
+    for (char *line = strtok_r(buf, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '#' || !*p) continue;
+        char *eq = strchr(p, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char *k = p;
+        char *end = eq;
+        while (end > k && (end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
+        if (strcmp(k, key) != 0) continue;
+        char *v = eq + 1;
+        while (*v == ' ' || *v == '\t') v++;
+        char *ve = v + strlen(v);
+        while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) *--ve = 0;
+        *out = atof(v);
+        return 1;
+    }
+    return 0;
+}
+
+static double core_config_get_double(const char *plugin_id, const char *key, double fallback) {
+    if (!plugin_id || !*plugin_id || !key || !*key) return fallback;
+    char path[512];
+    double v = fallback;
+    snprintf(path, sizeof path, "%s/config/%s.conf", g_state_dir, plugin_id);
+    if (config_lookup_file(path, key, &v)) return v;
+    snprintf(path, sizeof path, "/etc/ae5i-sim/%s.conf", plugin_id);
+    if (config_lookup_file(path, key, &v)) return v;
+    return fallback;
+}
 
 static int (*real_open_fn)(const char *, int, ...);
 static int (*real_open64_fn)(const char *, int, ...);
@@ -169,13 +284,13 @@ static void register_plugin_from_handle(void *h, const char *file) {
         core_log("core", "plugin limit reached, skipping %s", file);
         return;
     }
-    typedef const ae5i_sim_plugin_v1_t *(*plugin_entry_fn)(void);
+    typedef const ae5i_sim_plugin_t *(*plugin_entry_fn)(void);
     plugin_entry_fn entry = (plugin_entry_fn)dlsym(h, AE5I_SIM_PLUGIN_ENTRY_SYMBOL);
     if (!entry) {
         core_log("core", "%s: missing %s", file, AE5I_SIM_PLUGIN_ENTRY_SYMBOL);
         return;
     }
-    const ae5i_sim_plugin_v1_t *desc = entry();
+    const ae5i_sim_plugin_t *desc = entry();
     if (!desc) {
         core_log("core", "%s: %s returned NULL", file, AE5I_SIM_PLUGIN_ENTRY_SYMBOL);
         return;
@@ -231,7 +346,7 @@ static void build_device_table(void) {
         }
     }
     for (int i = 0; i < g_nplugins; ++i) {
-        const ae5i_sim_plugin_v1_t *d = g_plugins[i].desc;
+        const ae5i_sim_plugin_t *d = g_plugins[i].desc;
         if (d->kind != AE5I_SIM_PLUGIN_DEVICE) continue;
         for (size_t k = 0; k < d->device_count && g_ndevices < MAX_DEVICES; ++k) {
             g_devices[g_ndevices].ops = &d->devices[k];
@@ -241,6 +356,57 @@ static void build_device_table(void) {
             g_ndevices++;
         }
     }
+}
+
+/* v2: 读取 {state_dir}/trigger 的 "seq plugin trigger arg..." 并分发到插件 on_trigger。
+ * Host 通过串口控制通道写入该文件；插件自行决定如何把事件注入固件私有接口。 */
+static void *trigger_dispatch_thread(void *unused) {
+    (void)unused;
+    char path[320];
+    snprintf(path, sizeof path, "%s/trigger", g_state_dir);
+    unsigned long last_seq = 0;
+    for (;;) {
+        usleep(50000);
+        long fd = syscall(SYS_openat, AT_FDCWD, path, O_RDONLY, 0);
+        if (fd < 0) continue;
+        char buf[1024];
+        long n = syscall(SYS_read, (int)fd, buf, sizeof buf - 1);
+        syscall(SYS_close, (int)fd);
+        if (n <= 0) continue;
+        buf[n] = 0;
+        char *nl = strchr(buf, '\n');
+        if (nl) *nl = 0;
+        char *p = buf;
+        while (*p == ' ' || *p == '\t') p++;
+        char *t1 = strsep(&p, " \t");
+        char *t2 = strsep(&p, " \t");
+        char *t3 = strsep(&p, " \t");
+        if (!t1 || !t2 || !t3) continue;
+        unsigned long seq = strtoul(t1, NULL, 10);
+        if (seq == 0 || seq == last_seq) continue;
+        last_seq = seq;
+        while (*p == ' ' || *p == '\t') p++;
+        char *arg = p;
+        size_t al = strlen(arg);
+        while (al > 0 && (arg[al-1] == ' ' || arg[al-1] == '\t' || arg[al-1] == '\r')) arg[--al] = 0;
+        int dispatched = 0;
+        for (int i = 0; i < g_nplugins; ++i) {
+            const ae5i_sim_plugin_t *d = g_plugins[i].desc;
+            if (d && strcmp(d->id, t2) == 0) {
+                if (d->on_trigger) {
+                    int rc = d->on_trigger(t3, arg);
+                    core_log("trigger", "%s.%s arg='%s' rc=%d", t2, t3, arg, rc);
+                    dispatched = 1;
+                } else {
+                    core_log("trigger", "%s has no on_trigger (trigger=%s)", t2, t3);
+                    dispatched = 1;
+                }
+                break;
+            }
+        }
+        if (!dispatched) core_log("trigger", "unknown plugin '%s' trigger='%s' arg='%s'", t2, t3, arg);
+    }
+    return NULL;
 }
 
 static void core_run_init(void) {
@@ -258,11 +424,18 @@ static void core_run_init(void) {
     g_host.state_dir = g_state_dir;
     g_host.log_dir = g_log_dir;
     g_host.plugin_dir = g_plugin_dir;
+    g_host.signal_set = core_signal_set;
+    g_host.signal_get = core_signal_get;
+    g_host.signal_has = core_signal_has;
+    g_host.signal_count = core_signal_count;
+    g_host.signal_name = core_signal_name;
+    g_host.signal_value = core_signal_value;
+    g_host.config_get_double = core_config_get_double;
 
     scan_plugins();
 
     for (int i = 0; i < g_nplugins; ++i) {
-        const ae5i_sim_plugin_v1_t *d = g_plugins[i].desc;
+        const ae5i_sim_plugin_t *d = g_plugins[i].desc;
         if (d->init && d->init(&g_host) != 0) {
             core_log("core", "plugin %s init failed; disabling", d->id);
             g_plugins[i].desc = NULL;
@@ -278,7 +451,7 @@ static void core_run_init(void) {
     g_nplugins = w;
     build_device_table();
     for (int i = 0; i < g_nplugins; ++i) {
-        const ae5i_sim_plugin_v1_t *d = g_plugins[i].desc;
+        const ae5i_sim_plugin_t *d = g_plugins[i].desc;
         if (d->kind == AE5I_SIM_PLUGIN_SERVICE && d->start) {
             int rc = d->start();
             core_log("core", "service %s start rc=%d", d->id, rc);
@@ -290,6 +463,9 @@ static void core_run_init(void) {
     core_log("core", "ready: %d plugins, %d device rules", g_nplugins, g_ndevices);
     g_initialized = 1;
     g_initializing = 0;
+    pthread_t tt;
+    if (pthread_create(&tt, NULL, trigger_dispatch_thread, NULL) == 0)
+        pthread_detach(tt);
 }
 
 __attribute__((constructor)) static void ae5i_sim_core_init(void) {
