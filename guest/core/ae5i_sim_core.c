@@ -169,10 +169,15 @@ static void register_plugin_from_handle(void *h, const char *file) {
         core_log("core", "plugin limit reached, skipping %s", file);
         return;
     }
-    const ae5i_sim_plugin_v1_t *desc =
-        (const ae5i_sim_plugin_v1_t *)dlsym(h, AE5I_SIM_PLUGIN_ENTRY_SYMBOL);
-    if (!desc) {
+    typedef const ae5i_sim_plugin_v1_t *(*plugin_entry_fn)(void);
+    plugin_entry_fn entry = (plugin_entry_fn)dlsym(h, AE5I_SIM_PLUGIN_ENTRY_SYMBOL);
+    if (!entry) {
         core_log("core", "%s: missing %s", file, AE5I_SIM_PLUGIN_ENTRY_SYMBOL);
+        return;
+    }
+    const ae5i_sim_plugin_v1_t *desc = entry();
+    if (!desc) {
+        core_log("core", "%s: %s returned NULL", file, AE5I_SIM_PLUGIN_ENTRY_SYMBOL);
         return;
     }
     if (desc->abi_version != AE5I_SIM_PLUGIN_ABI_VERSION) {

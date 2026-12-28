@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 
-// OEM QKey 注入、档位/倒车/油门与车辆状态控制。
+// OEM QKey 注入、档位/倒车/启动解 P/油门/左右刹车/灯光与车辆状态控制。
 extension AppDelegate {
     // MARK: - 按键注入
 
@@ -18,14 +18,9 @@ extension AppDelegate {
     func injectKeyDown(_ key: Int) { injectKey(key, mode: 1) }
     func injectKeyUp(_ key: Int) { injectKey(key, mode: 2) }
 
-    @objc func sendCustomKeyClicked() {
-        var s = customKeyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if s.hasPrefix("0x") { s.removeFirst(2) }
-        guard let key = Int(s, radix: 16), key > 0 else {
-            statusLabel.stringValue = "自定义 QKey 无效：\(customKeyField.stringValue)"
-            return
-        }
-        injectKey(key, mode: 0, hold: 40)
+    @objc func customKeyClicked() {
+        injectKey(KEY_CUSTOM, mode: 0, hold: 40)
+        statusLabel.stringValue = String(format: "自定义按键 QKey 0x%x", KEY_CUSTOM)
     }
 
     @objc func otaComboClicked() {
@@ -56,7 +51,7 @@ extension AppDelegate {
         }
     }
 
-    // MARK: - 档位 / 倒车 / 油门
+    // MARK: - 启动解除 P 档 / 档位 / 倒车 / 油门
 
     func gearDisplayName(_ g: Int) -> String { gearNames[g] ?? "未知" }
 
@@ -64,11 +59,15 @@ extension AppDelegate {
         let rev = gearState == 5
         let base = rev ? (gearBeforeReverse ?? 2) : gearState
         let name = gearDisplayName(gearState)
-        let suffix = rev ? "（松手恢复 \(gearDisplayName(base))）" : ""
+        let suffix = rev ? "（松手恢复 \(gearDisplayName(base))）" : (gearState == 0 ? "（按「启动」解除 P 档）" : "")
         gearStatusLabel.stringValue = "当前档位：\(name)\(suffix)"
         let dm = gearDriveMode(gearState)
         state["gear"] = "\(gearState)"
         state["drive_mode"] = "\(dm)"
+        if gearState == 0 {
+            throttleSlider.doubleValue = 0
+            state["throttle"] = "0"
+        }
         scheduleStatePush()
         refreshThrottleReadout()
     }
@@ -84,10 +83,26 @@ extension AppDelegate {
         }
     }
 
+    /// 右手「启动（解除 P 档）」：上电 P 档时进入默认街道 D；已在行进档位时保持当前档位。
+    @objc func startOrReleasePark() {
+        if gearBeforeReverse != nil { return }
+        if gearState == 0 {
+            gearState = gearBeforeStart
+            refreshGearUI()
+            statusLabel.stringValue = "启动：解除 P 档 → \(gearDisplayName(gearState))"
+        } else {
+            statusLabel.stringValue = "已启动，当前 \(gearDisplayName(gearState))"
+        }
+    }
+
     func gearStep(_ delta: Int) {
         guard gearBeforeReverse == nil else { return }
+        if gearState == 0 {
+            statusLabel.stringValue = "当前 P 驻车，请先按右手「启动（解除 P 档）」"
+            return
+        }
         guard let idx = gearOrder.firstIndex(of: gearState) else {
-            gearState = 2; refreshGearUI(); return
+            gearState = gearBeforeStart; refreshGearUI(); return
         }
         let next = min(gearOrder.count - 1, max(0, idx + delta))
         if next != idx {
@@ -97,7 +112,13 @@ extension AppDelegate {
         }
     }
 
-    func gearDownPress() {
+    @objc func gearUpClicked() { gearStep(+1) }
+
+    @objc func gearDownPress() {
+        if gearState == 0 {
+            statusLabel.stringValue = "当前 P 驻车，请先按右手「启动（解除 P 档）」"
+            return
+        }
         if gearBeforeReverse != nil { return }
         gearDownHeld = true
         gearDownLongWork?.cancel()
@@ -112,7 +133,7 @@ extension AppDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
     }
 
-    func gearDownRelease() {
+    @objc func gearDownRelease() {
         gearDownHeld = false
         gearDownLongWork?.cancel()
         gearDownLongWork = nil
@@ -143,51 +164,51 @@ extension AppDelegate {
         let estS = Int(round(maxS * Double(thr) / 100.0))
         let estP = Int(round(maxP * Double(thr) / 100.0))
         throttleLabel.stringValue = "油门转把（霍尔 → 控制器 → MCU → 仪表）：\(thr)%"
-        throttleReadout.stringValue = "油门 \(thr)% → 目标 ≈ \(estS) km/h · \(estP) W（\(gearDisplayName(gearState))）"
+        if gearState == 0 {
+            throttleReadout.stringValue = "P 驻车：油门切断（按「启动」解除 P 后有效）"
+        } else {
+            throttleReadout.stringValue = "油门 \(thr)% → 目标 ≈ \(estS) km/h · \(estP) W（\(gearDisplayName(gearState))）"
+        }
     }
 
     @objc func throttleChanged() {
+        if gearState == 0 {
+            throttleSlider.doubleValue = 0
+            state["throttle"] = "0"
+            refreshThrottleReadout()
+            scheduleStatePush()
+            statusLabel.stringValue = "P 驻车：请先按右手「启动（解除 P 档）」再拧油门"
+            return
+        }
         let v = Int(round(throttleSlider.doubleValue))
         state["throttle"] = "\(v)"
         refreshThrottleReadout()
         scheduleStatePush()
     }
 
-    func setBrake(_ on: Bool) {
+    // MARK: - 左右刹车
+
+    func refreshBrakeButtons() {
+        let on = leftBrakeOn || rightBrakeOn
+        leftBrakeButton?.style(leftBrakeOn ? "左刹车 ✓ 刹车中" : "左刹车",
+                               leftBrakeOn ? rgb(185, 28, 28) : rgb(100, 116, 139))
+        rightBrakeButton?.style(rightBrakeOn ? "右刹车 ✓ 刹车中" : "右刹车",
+                                rightBrakeOn ? rgb(185, 28, 28) : rgb(100, 116, 139))
         state["brake"] = on ? "100" : "0"
-        brakeButton.style(on ? "刹车中" : "刹车", on ? rgb(185, 28, 28) : rgb(100, 116, 139))
-        scheduleStatePush()
-        statusLabel.stringValue = on ? "刹车按下（控制器目标速度 0）" : "刹车松开"
     }
 
-    func applyQuickScenario(_ name: String) {
-        switch name {
-        case "静止":
-            throttleSlider.doubleValue = 0; state["throttle"] = "0"
-            setBrake(true)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in self?.setBrake(false) }
-            statusLabel.stringValue = "场景：静止（油门 0 + 刹车减速）"
-        case "城市 25":
-            gearState = 2; gearBeforeReverse = nil
-            throttleSlider.doubleValue = 50; state["throttle"] = "50"
-            state["brake"] = "0"
-            refreshGearUI(); refreshThrottleReadout(); scheduleStatePush()
-            statusLabel.stringValue = "场景：城市街道 25 km/h（D 档 50% 油门）"
-        case "高速 80":
-            gearState = 3; gearBeforeReverse = nil
-            throttleSlider.doubleValue = 84; state["throttle"] = "84"
-            state["brake"] = "0"
-            refreshGearUI(); refreshThrottleReadout(); scheduleStatePush()
-            statusLabel.stringValue = "场景：高速 80 km/h（S 档 84% 油门）"
-        case "低电量":
-            state["battery"] = "12"; state["bms"] = "12"
-            batterySlider.doubleValue = 12; batteryLabel.stringValue = "电量 12 %"
-            state["range"] = "20"; rangeSlider.doubleValue = 20; rangeLabel.stringValue = "续航 20 km"
-            scheduleStatePush()
-            statusLabel.stringValue = "场景：低电量 12% / 续航 20 km"
-        default: break
-        }
+    func setBrake(left: Bool, on: Bool) {
+        if left { leftBrakeOn = on } else { rightBrakeOn = on }
+        refreshBrakeButtons()
+        scheduleStatePush()
+        let any = leftBrakeOn || rightBrakeOn
+        statusLabel.stringValue = any ? "刹车按下（\(left ? "左" : "右")手，控制器目标速度 0）" : "刹车松开"
     }
+
+    @objc func leftBrakeDown() { setBrake(left: true, on: true) }
+    @objc func leftBrakeUp() { setBrake(left: true, on: false) }
+    @objc func rightBrakeDown() { setBrake(left: false, on: true) }
+    @objc func rightBrakeUp() { setBrake(left: false, on: false) }
 
     // MARK: - 其他车辆状态
 
@@ -229,16 +250,44 @@ extension AppDelegate {
             guard let b = lampButtons[key] else { return }
             b.style(on ? "\(title) ✓" : title, on ? onColor : offColor, fontSize: 10.5)
         }
-        set("high_beam", state["high_beam"] == "1", "远光", rgb(202, 138, 4), rgb(100, 116, 139))
+        let high = state["high_beam"] == "1"
+        let low = state["big_light"] == "1" && !high
+        set("high_beam", high, "远光", rgb(202, 138, 4), rgb(100, 116, 139))
+        set("low_beam", low, "近光", rgb(180, 133, 42), rgb(100, 116, 139))
         set("hazard", state["hazard"] == "1", "双闪", rgb(220, 38, 38), rgb(100, 116, 139))
-        set("turn_left", state["turn_left"] == "1", "左转向", rgb(217, 119, 6), rgb(100, 116, 139))
-        set("turn_right", state["turn_right"] == "1", "右转向", rgb(217, 119, 6), rgb(100, 116, 139))
+        set("turn_left", state["turn_left"] == "1", "左转向灯", rgb(217, 119, 6), rgb(100, 116, 139))
+        set("turn_right", state["turn_right"] == "1", "右转向灯", rgb(217, 119, 6), rgb(100, 116, 139))
     }
 
+    /// 远光/近光按真实开关逻辑：远光需近光点亮；近光点亮时关闭远光。
     @objc func toggleHighBeam() {
-        state["high_beam"] = (state["high_beam"] == "1") ? "0" : "1"
+        let on = state["high_beam"] != "1"
+        if on {
+            state["high_beam"] = "1"
+            state["big_light"] = "1"
+            statusLabel.stringValue = "灯光：远光开启"
+        } else {
+            state["high_beam"] = "0"
+            state["big_light"] = "0"
+            statusLabel.stringValue = "灯光：关闭"
+        }
         refreshLampButtons(); scheduleStatePush()
     }
+
+    @objc func toggleLowBeam() {
+        let lowOn = state["big_light"] == "1" && state["high_beam"] != "1"
+        if lowOn {
+            state["big_light"] = "0"
+            state["high_beam"] = "0"
+            statusLabel.stringValue = "灯光：关闭"
+        } else {
+            state["big_light"] = "1"
+            state["high_beam"] = "0"
+            statusLabel.stringValue = "灯光：近光开启"
+        }
+        refreshLampButtons(); scheduleStatePush()
+    }
+
     @objc func toggleHazard() {
         let on = state["hazard"] != "1"
         state["hazard"] = on ? "1" : "0"
@@ -257,5 +306,4 @@ extension AppDelegate {
         if on { state["turn_left"] = "0"; state["hazard"] = "0" }
         refreshLampButtons(); scheduleStatePush()
     }
-
 }

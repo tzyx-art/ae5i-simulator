@@ -29,7 +29,7 @@ final class QEMUController {
               fm.fileExists(atPath: initramfs.path) else {
             throw NSError(domain: "AE5i", code: 3, userInfo: [NSLocalizedDescriptionKey: "虚拟机内核/DTB/initramfs 不完整"])
         }
-        let append = "console=ttyAMA0,115200 root=/dev/ram rdinit=/init printk.time=1 qwait_scale=0 quiet loglevel=0 qzui=0 qzuidemo=\(mode.demoFlag) qssh=1 qearly=0 qcfcpsim=\(mode.sim)"
+        let append = "console=ttyAMA0,115200 root=/dev/ram rdinit=/init printk.time=1 qwait_scale=0 quiet loglevel=0 qzui=0 qssh=1 qearly=0 qcfcpsim=\(mode.sim)"
         let p = Process()
         p.executableURL = URL(fileURLWithPath: launcher)
         p.arguments = [qemu, "-L", SimPaths.qemuLibDir, "-M", "vexpress-a9", "-cpu", "cortex-a9",

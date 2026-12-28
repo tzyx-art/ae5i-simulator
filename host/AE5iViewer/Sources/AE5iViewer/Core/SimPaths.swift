@@ -18,6 +18,33 @@ struct SimPaths {
         if fm.fileExists(atPath: sub.appendingPathComponent("zImage").path) { return sub }
         return res
     }
+    /// 纯模拟器运行时（init + libae5i_sim_core + 插件），不包含任何固件应用层。
+    static var runtimeDir: URL {
+        if let v = envPath("AE5I_SIM_RUNTIME_DIR") { return URL(fileURLWithPath: v) }
+        let res = resourceDir.appendingPathComponent("sim-runtime")
+        if fm.fileExists(atPath: res.appendingPathComponent("init").path) { return res }
+        // 开发环境回退到仓库 build/guest/rootfs
+        let repo = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+        return repo.appendingPathComponent("build/guest/rootfs")
+    }
+    /// 模拟器平台文件（dropbear / fakeprop / ipcshim / authorized_keys），同样不包含固件应用层。
+    static var platformDir: URL {
+        if let v = envPath("AE5I_SIM_PLATFORM_DIR") { return URL(fileURLWithPath: v) }
+        let res = resourceDir.appendingPathComponent("platform")
+        if fm.fileExists(atPath: res.appendingPathComponent("bin/dropbear").path) { return res }
+        let repo = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+        return repo.appendingPathComponent("platform")
+    }
+    static var appIconPath: String {
+        let res = resourceDir.appendingPathComponent("AppIcon.icns").path
+        return fm.fileExists(atPath: res) ? res : ""
+    }
     static var frameworksDir: URL {
         if let v = envPath("AE5I_SIM_FRAMEWORKS_DIR") { return URL(fileURLWithPath: v) }
         let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/Frameworks")

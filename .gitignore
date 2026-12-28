@@ -1,6 +1,7 @@
 # 构建产物
 build/
 dist/
+.idea/
 *.o
 *.dylib
 .DS_Store
@@ -15,6 +16,7 @@ assets/tools/
 *.bin
 *.BIN
 *.dmg
+!platform/etc/__properties__.bin
 
 # 本地密钥
 *.pem

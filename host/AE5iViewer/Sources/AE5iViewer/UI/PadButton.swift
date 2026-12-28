@@ -16,9 +16,9 @@ final class PadButton: NSButton {
         wantsLayer = true
         layer?.cornerRadius = 7
         layer?.borderWidth = 1
-        layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.30).cgColor
+        layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.55).cgColor
         baseColor = color
-        litColor = color.blended(withFraction: 0.28, of: .white) ?? color
+        litColor = color.blended(withFraction: 0.32, of: .white) ?? color
         let attrs: [NSAttributedString.Key: Any] = [
             .foregroundColor: NSColor.white,
             .font: NSFont.systemFont(ofSize: fontSize, weight: .semibold),
@@ -45,5 +45,3 @@ final class PadButton: NSButton {
         onUp?()
     }
 }
-
-

@@ -35,6 +35,13 @@ static int enable_ssh = 0; /* QEMU 调试用：cmdline qssh=1 时启动 dropbear
 static int enable_carplay = 0; /* cmdline qcarplay=1 时拉起 zcarplayd（AirPlay 接收端 + MFi 就绪） */
 static int services_started = 0;
 
+/* 开机结束画面快照：用于 fbprobe 区分「静态 Logo/动画末帧」与 Launcher 真正绘出的首帧。 */
+static unsigned char *g_boot_frame = NULL;
+static size_t g_boot_frame_size = 0;
+static unsigned long g_boot_frame_stride = 0;
+static int g_boot_frame_bpp = 0;
+static unsigned long g_boot_frame_w = 0, g_boot_frame_h = 0;
+
 static void setup_binderfs(void) {
     mkdir("/dev/binderfs", 0755);
     if (mount("binder", "/dev/binderfs", "binder", 0, NULL) < 0) {
@@ -131,6 +138,53 @@ static void logmsg(const char *s) {
     if (fd < 0) fd = 1;
     write(fd, buf, strlen(buf));
     if (fd > 2) close(fd);
+}
+
+static void dump_log_tail(const char *tag, const char *path, off_t max_bytes) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return;
+    off_t sz = lseek(fd, 0, SEEK_END);
+    if (sz <= 0) { close(fd); return; }
+    off_t start = sz > max_bytes ? sz - max_bytes : 0;
+    lseek(fd, start, SEEK_SET);
+    char *buf = malloc((size_t)max_bytes + 2);
+    if (!buf) { close(fd); return; }
+    ssize_t n = read(fd, buf, (size_t)max_bytes);
+    close(fd);
+    if (n <= 0) { free(buf); return; }
+    buf[n] = 0;
+    char head[160];
+    snprintf(head, sizeof head, "[qinit] %s tail (%ld bytes):\n", tag, (long)n);
+    logmsg(head);
+    logmsg(buf);
+    logmsg("\n");
+    free(buf);
+}
+
+static int write_text_file(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return -1;
+    ssize_t len = (ssize_t)strlen(text);
+    ssize_t n = write(fd, text, (size_t)len);
+    close(fd);
+    return n == len ? 0 : -1;
+}
+
+/* D-Bus / 原厂服务需要 machine-id；真实设备由首次启动脚本生成，模拟器在此补齐稳定值。 */
+static void ensure_machine_id(void) {
+    static const char *mid = "d0c5f0e0a5e54b6f9a1b2c3d4e5f6071\n";
+    mkdir("/tmp/sp/var", 0755);
+    mkdir("/tmp/sp/var/lib", 0755);
+    mkdir("/tmp/sp/var/lib/dbus", 0755);
+    if (access("/etc/machine-id", F_OK) != 0 && write_text_file("/etc/machine-id", mid) != 0) {
+        logmsg("[qinit] write /etc/machine-id failed\n");
+    }
+    if (access("/tmp/sp/var/lib/dbus/machine-id", F_OK) != 0) {
+        write_text_file("/tmp/sp/var/lib/dbus/machine-id", mid);
+    }
+    if (access("/etc/shells", F_OK) != 0) {
+        write_text_file("/etc/shells", "/bin/sh\n/bin/ash\n/bin/bash\n");
+    }
 }
 
 static void load_wait_scale(void) {
@@ -304,19 +358,6 @@ static int load_bootlogo(BootLogo *l) {
     return 0;
 }
 
-static unsigned int logo_expected(const BootLogo *l, unsigned long x, unsigned long y) {
-    if (l->fmt == 2) {
-        unsigned int v = ((const unsigned short *)l->buf)[y * l->w + x];
-        unsigned int r = ((v >> 11) & 0x1f) * 255 / 31;
-        unsigned int g = ((v >> 5) & 0x3f) * 255 / 63;
-        unsigned int b = (v & 0x1f) * 255 / 31;
-        return (r << 16) | (g << 8) | b;
-    }
-    unsigned char byte = l->buf[y * l->stride + (x >> 2)];
-    unsigned int q = (byte >> (6 - 2 * (x & 3))) & 3;
-    return bootlogo_pal[q];
-}
-
 static void fb_px_rgb(const unsigned char *px, int bpp, int *r, int *g, int *b) {
     if (bpp == 2) {
         unsigned int v = (unsigned int)px[0] | ((unsigned int)px[1] << 8);
@@ -327,33 +368,6 @@ static void fb_px_rgb(const unsigned char *px, int bpp, int *r, int *g, int *b) 
         *b = px[0]; *g = px[1]; *r = px[2]; /* XRGB8888 little-endian */
     }
 }
-
-static int fb_px_is_logo(const unsigned char *px, int bpp, unsigned int color) {
-    if (bpp == 2) {
-        unsigned int a = (unsigned int)px[0] | ((unsigned int)px[1] << 8);
-        return a == (unsigned int)rgb565(color);
-    }
-    return px[0] == (color & 0xff) && px[1] == ((color >> 8) & 0xff) && px[2] == ((color >> 16) & 0xff);
-}
-
-static int logo_px_matches(const BootLogo *l, unsigned long x, unsigned long y,
-                           const unsigned char *px, int bpp) {
-    if (l->fmt == 2) {
-        unsigned int v = ((const unsigned short *)l->buf)[y * l->w + x];
-        if (bpp == 2)
-            return (((unsigned int)px[0] | ((unsigned int)px[1] << 8)) == v);
-        unsigned int r = ((v >> 11) & 0x1f) * 255 / 31;
-        unsigned int g = ((v >> 5) & 0x3f) * 255 / 63;
-        unsigned int b = (v & 0x1f) * 255 / 31;
-        int dr = (int)px[2] - (int)r, dg = (int)px[1] - (int)g, db = (int)px[0] - (int)b;
-        if (dr < 0) dr = -dr;
-        if (dg < 0) dg = -dg;
-        if (db < 0) db = -db;
-        return dr <= 8 && dg <= 8 && db <= 8;
-    }
-    return fb_px_is_logo(px, bpp, logo_expected(l, x, y));
-}
-
 
 /* ---------------- 官方开机动画（离线烘焙 ZBA1：1024x600 RGB565LE + 逐帧 LZ4） ---------------- */
 static unsigned int ba_rd32(const unsigned char *p) {
@@ -566,51 +580,35 @@ static int draw_bootlogo(void) {
     return 0;
 }
 
-/* Launcher 启动时会先清屏再加载 UI；检测到清屏后重绘一次静态 Logo，保证一直可见到首帧出现。 */
-static void spawn_bootlogo_guard(void) {
-    pid_t p = fork();
-    if (p != 0) return;
-    nice(5);
-    BootLogo l;
-    if (load_bootlogo(&l) != 0) _exit(1);
+/* 开机动画/静态 Logo 显示结束后，保存一帧参考画面。之后 fbprobe 只把
+ * 「比参考画面新出现的亮像素」当成 Launcher UI 首帧，避免把动画末帧误判为 UI。 */
+static void capture_boot_reference(void) {
     int fd = open("/dev/fb0", O_RDONLY);
-    if (fd < 0) { free(l.buf); _exit(1); }
+    if (fd < 0) return;
     struct fb_var_screeninfo vi;
     memset(&vi, 0, sizeof vi);
-    if (ioctl(fd, FBIOGET_VSCREENINFO, &vi) < 0) { close(fd); free(l.buf); _exit(1); }
-    unsigned long xres = vi.xres ? vi.xres : 1024, yres = vi.yres ? vi.yres : 600;
-    unsigned long vstride = vi.xres_virtual ? vi.xres_virtual : xres;
+    if (ioctl(fd, FBIOGET_VSCREENINFO, &vi) < 0) { close(fd); return; }
     int bpp = vi.bits_per_pixel / 8;
-    if (bpp != 2 && bpp != 4) bpp = 2;
-    unsigned long size = vstride * yres * bpp;
+    if (bpp != 2 && bpp != 4) { close(fd); return; }
+    unsigned long xres = vi.xres ? vi.xres : 1024;
+    unsigned long yres = vi.yres ? vi.yres : 600;
+    unsigned long vstride = vi.xres_virtual ? vi.xres_virtual : xres;
+    size_t size = (size_t)vstride * yres * (size_t)bpp;
     unsigned char *m = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
-    if (m == MAP_FAILED) { close(fd); free(l.buf); _exit(1); }
-    int need_redraw = 0;
-    for (int i = 0; i < 150; i++) { /* 最多轮询 3 秒 */
-        int logo_px = 0, other_bright = 0;
-        for (unsigned long y = 8; y < yres; y += 32) {
-            for (unsigned long x = 8; x < xres; x += 32) {
-                const unsigned char *px = m + (y * vstride + x) * bpp;
-                int r, g, b, sum;
-                fb_px_rgb(px, bpp, &r, &g, &b);
-                sum = r + g + b;
-                if (sum <= 45) continue;
-                if (x < l.w && y < l.h && logo_px_matches(&l, x, y, px, bpp)) {
-                    logo_px++;
-                    continue;
-                }
-                other_bright++;
-            }
-        }
-        if (other_bright >= 4) { need_redraw = 0; break; } /* Launcher 已经开始画 UI */
-        if (logo_px == 0) { need_redraw = 1; break; }      /* 屏幕已被清黑：需要重绘 Logo */
-        usleep(20000);
+    close(fd);
+    if (m == MAP_FAILED) return;
+    unsigned char *copy = malloc(size);
+    if (copy) {
+        memcpy(copy, m, size);
+        free(g_boot_frame);
+        g_boot_frame = copy;
+        g_boot_frame_size = size;
+        g_boot_frame_stride = vstride;
+        g_boot_frame_bpp = bpp;
+        g_boot_frame_w = xres;
+        g_boot_frame_h = yres;
     }
     munmap(m, size);
-    close(fd);
-    free(l.buf);
-    if (need_redraw) draw_bootlogo();
-    _exit(0);
 }
 
 static void spawn_fbprobe(void) {
@@ -640,9 +638,10 @@ static void spawn_fbprobe(void) {
         if (defer_services) start_deferred_services();
         _exit(1);
     }
-    /* 预加载静态开机画面，采样时排除 Logo 像素，只认 Launcher 绘制出的异色/新增亮像素。 */
-    BootLogo l;
-    int logo_ok = (load_bootlogo(&l) == 0);
+    /* 与开机结束参考帧对比：只认比参考帧「新出现的亮像素」，避免把 Logo/动画末帧当 UI。 */
+    int have_ref = (g_boot_frame && g_boot_frame_size == size &&
+                    g_boot_frame_bpp == bpp && g_boot_frame_stride == vstride &&
+                    g_boot_frame_w == xres && g_boot_frame_h == yres);
     for (int i = 0; i < 3000; i++) {
         int nz = 0, total = 0;
         for (unsigned long y = 8; y < yres; y += 16) {
@@ -652,12 +651,19 @@ static void spawn_fbprobe(void) {
                 int r, g, b;
                 fb_px_rgb(px, bpp, &r, &g, &b);
                 if (r + g + b <= 45) continue;
-                if (logo_ok && x < l.w && y < l.h && logo_px_matches(&l, x, y, px, bpp))
-                    continue; /* 静态开机画面本身，不算 Launcher 首帧 */
+                if (have_ref) {
+                    int rr, rg, rb;
+                    fb_px_rgb(g_boot_frame + (y * vstride + x) * bpp, bpp, &rr, &rg, &rb);
+                    int dr = r - rr, dg = g - rg, db = b - rb;
+                    if (dr < 0) dr = -dr;
+                    if (dg < 0) dg = -dg;
+                    if (db < 0) db = -db;
+                    if (dr + dg + db <= 60) continue; /* 仍是开机画面，不算 Launcher 首帧 */
+                }
                 nz++;
             }
         }
-        if (total > 0 && nz * 200 >= total * 3) { /* 1.5% 非 Logo 亮像素 */
+        if (total > 0 && nz * 200 >= total * 3) { /* 1.5% 新出现的亮像素 */
             char b[128];
             snprintf(b, sizeof b, "[qinit] first_frame ms=%.1f nz=%d/%d\n", mono_sec() * 1000.0, nz, total);
             logmsg(b);
@@ -759,6 +765,8 @@ int main(void) {
         }
     }
 
+    ensure_machine_id();
+
     /* qzui=0（原厂 Launcher 宿主）时先把后台服务和 Launcher 拉起来，与 0.6s 开机动画并行，
      * 让预算好的 LVGL 首帧在开机动画结束后立刻接管屏幕，而不是再等 Launcher 事件循环。 */
     int launcher_early = 0;
@@ -794,6 +802,7 @@ int main(void) {
     char lb[128];
     snprintf(lb, sizeof lb, "[qinit] bootlogo_done rc=%d ms=%.1f\n", logo_rc, mono_sec() * 1000.0 - t_logo * 1000.0);
     logmsg(lb);
+    capture_boot_reference();
     touch_file("/tmp/sp/bootanim.done");
 
     pid_t ui_pid = -1;
@@ -813,7 +822,7 @@ int main(void) {
         ui_pid = run_bg(ui_name, ui_path, ui_log);
         start_all_services();
         /* zui2 首帧是整屏直绘，不会先清黑；不再 fork logo guard，避免重绘竞争和额外读盘 */
-        if (!(ui_mode == 2 && strcmp(ui_name, "zui2") == 0)) spawn_bootlogo_guard();
+        /* 模拟器不再重绘静态 Logo：纯固件 Launcher 清屏后很快自绘，重绘会与首帧竞争把 UI 盖掉 */
         spawn_fbprobe();
         logmsg("[qinit] init done, idling\n");
     } else {
@@ -839,7 +848,7 @@ int main(void) {
             logmsg("[qinit] starting Launcher\n");
             chdir("/application");
             launcher_pid = run_bg_env("Launcher", "/application/bin/Launcher", "/tmp/sp/log/launcher.log", launcher_envp);
-            spawn_bootlogo_guard();
+            /* 模拟器不再重绘静态 Logo（见上） */
         }
         spawn_fbprobe();
         logmsg("[qinit] init done, idling\n");
@@ -877,6 +886,7 @@ int main(void) {
                 int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
                 snprintf(fb, sizeof fb, "[qinit] Launcher exited signal=%d code=%d\n", sig, code);
                 logmsg(fb);
+                dump_log_tail("launcher.log", "/tmp/sp/log/launcher.log", 1400);
                 int mf = open("/tmp/sp/log/launcher-exit", O_WRONLY | O_CREAT | O_TRUNC, 0644);
                 if (mf >= 0) {
                     char mb[128];

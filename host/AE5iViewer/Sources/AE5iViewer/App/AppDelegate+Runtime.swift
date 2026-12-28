@@ -29,6 +29,10 @@ extension AppDelegate {
             return
         }
         vlog("selftest ready sshReady=true streaming=true")
+        if gearState == 0 {
+            startOrReleasePark()
+            vlog("selftest released P -> gear=\(gearState)")
+        }
         throttleSlider.doubleValue = 60
         throttleChanged()
         vlog("selftest throttle=60 gear=\(gearState)")
@@ -40,22 +44,25 @@ extension AppDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.2) { [weak self] in
             self?.saveFrameTo("/tmp/selftest_key.png", tag: "key")
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.6) { [weak self] in
+            self?.injectKey(KEY_BACK, mode: 0, hold: 40)  // 返回首页，避免后续换挡截图停在功能页
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.2) { [weak self] in
             self?.vlog("selftest gearDown press")
             self?.gearDownPress()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10.2) { [weak self] in
             guard let self = self else { return }
             self.vlog("selftest long-press gear=\(self.gearState) expect=5")
             self.saveFrameTo("/tmp/selftest_reverse.png", tag: "reverse")
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 9.2) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 11.4) { [weak self] in
             guard let self = self else { return }
             self.vlog("selftest pre-release gear=\(self.gearState) expect=5")
             self.gearDownRelease()
             self.vlog("selftest release gear=\(self.gearState) expect=2")
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10.2) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12.5) { [weak self] in
             guard let self = self else { return }
             self.throttleSlider.doubleValue = 0
             self.throttleChanged()
@@ -83,13 +90,18 @@ extension AppDelegate {
                 deadBanner.isHidden = !dead
                 if dead {
                     vlog("detected Launcher exit in console log")
-                    statusLabel.stringValue = "Launcher 已退出：屏幕停在最后一帧（模拟 CFCP 二次 open 触发 oops）"
+                    statusLabel.stringValue = "Launcher 已退出：屏幕停在最后一帧（真实固件模式复现固件 CFCP 二次 open 缺陷）"
                 }
             }
         }
         if now.timeIntervalSince(lastSSHCheck) >= 0.5 {
             lastSSHCheck = now
-            let alive = keyWriter.isAlive || stateWriter.isAlive
+            if streaming && qemu.running {
+                // 提前把两条常驻 SSH 管道都拉起；0 0 0 0 会被 keyinject 忽略，只用于预热连接。
+                if !keyWriter.isAlive { _ = keyWriter.send("0 0 0 0") }
+                if !stateWriter.isAlive { _ = stateWriter.send("throttle=0") }
+            }
+            let alive = keyWriter.isAlive && stateWriter.isAlive
             if alive != sshReady {
                 sshReady = alive
                 connLabel.stringValue = alive ? "SSH 控制：已连接（按键 + CFCP 状态/油门）" : "SSH 控制：连接中…"
@@ -97,7 +109,6 @@ extension AppDelegate {
                 if alive { pushStateNow() }
             }
         }
-        if !sshReady, streaming, !keyWriter.isAlive { _ = stateWriter.send("throttle=0") }
     }
 
     func tick() {

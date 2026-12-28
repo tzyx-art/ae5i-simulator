@@ -2,13 +2,14 @@ import AppKit
 import Foundation
 import Darwin
 
-if CommandLine.arguments.count >= 5, CommandLine.arguments[1] == "--prepare-firmware" {
+if CommandLine.arguments.count >= 4, CommandLine.arguments[1] == "--prepare-firmware" {
     let bin = URL(fileURLWithPath: CommandLine.arguments[2])
-    let base = URL(fileURLWithPath: CommandLine.arguments[3])
-    let outDir = URL(fileURLWithPath: CommandLine.arguments[4])
+    let outDir = URL(fileURLWithPath: CommandLine.arguments[3])
     do {
         let out = try FirmwareOverlayBuilder.buildOverlay(
-            bin: bin, baseInitramfs: base,
+            bin: bin,
+            runtimeDir: SimPaths.runtimeDir,
+            platformDir: SimPaths.platformDir,
             toolsDir: SimPaths.unsquashfsDir,
             workDir: outDir) { msg in print("[prepare] \(msg)"); fflush(stdout) }
         print(out.path)

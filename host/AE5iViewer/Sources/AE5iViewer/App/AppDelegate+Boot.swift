@@ -2,21 +2,26 @@ import AppKit
 import Foundation
 import Darwin
 
-// 启动/关机、固件 BIN 解包覆盖层、模式与截图。
+// 启动/关机、固件 BIN 合成 initramfs、模式与截图。
 extension AppDelegate {
-    // MARK: - 启动/关机/固件/模式
+    var firmwareReady: Bool { selectedBIN != nil && overlayInitrd != nil }
 
     func refreshLaunchControls() {
         let external = monitorAliveAtStart && !qemu.running
         let running = qemu.running || external
-        startButton.isEnabled = !running && !overlayBuilding
         stopButton.isEnabled = qemu.running || external
         modePopup.isEnabled = !running
         chooseBinButton.isEnabled = !running && !overlayBuilding
+        startButton.isEnabled = !running && !overlayBuilding && firmwareReady
+        if !firmwareReady && !overlayBuilding && firmwareLabel != nil {
+            firmwareLabel.stringValue = "固件：未选择（必须载入 BIN 后才能开机）"
+        }
         if external {
             titleLabel.stringValue = "正在查看外部运行的 QEMU（run_mac.sh）"
             modeLabel.stringValue = "模式：外部进程，由 run_mac.sh 决定"
         } else if running {
+            modeLabel.stringValue = "模式：\(bootMode.title)"
+        } else if !overlayBuilding {
             modeLabel.stringValue = "模式：\(bootMode.title)"
         }
     }
@@ -26,7 +31,7 @@ extension AppDelegate {
         previewLastIndex = -1; splashGrabbed = false; launcherDead = false
         deadBanner.isHidden = true
         loadingLabel.isHidden = false
-        loadingLabel.stringValue = "正在启动 AE5i 虚拟机…\n约 2 秒，请稍候"
+        loadingLabel.stringValue = "正在启动模拟器…\n正在装入所选固件的应用层，请稍候"
         imageView.image = nil
         sshReady = false
         qemuReady = false
@@ -37,7 +42,7 @@ extension AppDelegate {
         lastSSHCheck = Date.distantPast
         try? FileManager.default.removeItem(atPath: "/tmp/sp/log/launcher-exit")
         if !qemu.running && !monitorAliveAtStart {
-            statusLabel.stringValue = "选择固件与模式后点击「开机」。"
+            statusLabel.stringValue = "固件已就绪，点击「开机」。"
         }
     }
 
@@ -47,21 +52,26 @@ extension AppDelegate {
             return
         }
         if overlayBuilding {
-            statusLabel.stringValue = "固件 BIN 正在解包，请稍候…"
+            statusLabel.stringValue = "固件 BIN 正在解包合成，请稍候…"
             return
         }
-        let base = SimPaths.vmDir.appendingPathComponent("initramfs.cpio")
-        let initrd = overlayInitrd ?? base
+        guard firmwareReady, let initrd = overlayInitrd, let bin = selectedBIN else {
+            statusLabel.stringValue = "请先点击「选择固件 BIN」载入要运行的固件，再点击「开机」。"
+            refreshLaunchControls()
+            return
+        }
         do {
             try qemu.start(mode: bootMode, initramfs: initrd)
             resetForNewBoot()
             monitorAliveAtStart = false
             refreshLaunchControls()
-            statusLabel.stringValue = "QEMU 已启动：\(bootMode.title)\(selectedBIN != nil ? " · 固件 \(selectedBIN!.lastPathComponent)" : "")"
-            vlog("started qemu mode=\(bootMode.rawValue) initrd=\(initrd.path)")
+            statusLabel.stringValue = "QEMU 已启动：\(bootMode.title) · 固件 \(bin.lastPathComponent)"
+            vlog("started qemu mode=\(bootMode.rawValue) firmware=\(bin.lastPathComponent) initrd=\(initrd.path)")
         } catch {
             statusLabel.stringValue = "启动失败：\(error.localizedDescription)"
-            showAlert("无法启动模拟器", error.localizedDescription)
+            if ProcessInfo.processInfo.environment["AE5I_AUTOSTART"] != "1" {
+                showAlert("无法启动模拟器", error.localizedDescription)
+            }
         }
     }
 
@@ -94,7 +104,7 @@ extension AppDelegate {
         overlayBuilding = true
         selectedBIN = nil
         overlayInitrd = nil
-        firmwareLabel.stringValue = "固件：正在检查 \(url.lastPathComponent)…"
+        firmwareLabel.stringValue = "固件：正在读取 \(url.lastPathComponent)…"
         refreshLaunchControls()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
@@ -102,13 +112,16 @@ extension AppDelegate {
                 let info = try FirmwareOverlayBuilder.inspect(url)
                 DispatchQueue.main.async {
                     self.firmwareLabel.stringValue = "固件：\(url.lastPathComponent) · \(info.software)"
-                    self.statusLabel.stringValue = "正在解包固件 \(info.software)（spsdk/spapp）…"
+                    self.statusLabel.stringValue = "正在由固件解包合成 initramfs（rootfs / spsdk / spapp）…"
                 }
                 let work = SimPaths.appSupportDir.appendingPathComponent("FirmwareOverlay", isDirectory: true)
-                let base = SimPaths.vmDir.appendingPathComponent("initramfs.cpio")
-                let out = try FirmwareOverlayBuilder.buildOverlay(bin: url, baseInitramfs: base,
-                                                                  toolsDir: SimPaths.unsquashfsDir,
-                                                                  workDir: work) { msg in
+                let out = try FirmwareOverlayBuilder.buildOverlay(
+                    bin: url,
+                    runtimeDir: SimPaths.runtimeDir,
+                    platformDir: SimPaths.platformDir,
+                    toolsDir: SimPaths.unsquashfsDir,
+                    workDir: work
+                ) { msg in
                     DispatchQueue.main.async { self.statusLabel.stringValue = msg }
                 }
                 DispatchQueue.main.async {
@@ -116,16 +129,29 @@ extension AppDelegate {
                     self.overlayInitrd = out
                     self.overlayBuilding = false
                     self.firmwareLabel.stringValue = "固件：\(url.lastPathComponent) · \(info.software)"
-                    self.statusLabel.stringValue = "固件覆盖层就绪，选择模式后点击「开机」"
+                    self.statusLabel.stringValue = "固件应用层已就绪，点击「开机」运行所选固件"
                     self.refreshLaunchControls()
+                    self.vlog("firmware prepared bin=\(url.path) version=\(info.software) initrd=\(out.path)")
+                    if ProcessInfo.processInfo.environment["AE5I_AUTOSTART"] == "1" {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                            guard let self = self, !self.qemu.running else { return }
+                            self.vlog("autostart mode=\(self.bootMode.rawValue)")
+                            self.startClicked()
+                        }
+                    }
                 }
             } catch {
                 DispatchQueue.main.async {
                     self.overlayBuilding = false
-                    self.firmwareLabel.stringValue = "固件：内置模拟系统"
+                    self.selectedBIN = nil
+                    self.overlayInitrd = nil
+                    self.firmwareLabel.stringValue = "固件：未选择（必须载入 BIN 后才能开机）"
                     self.statusLabel.stringValue = "固件读取失败：\(error.localizedDescription)"
                     self.refreshLaunchControls()
-                    self.showAlert("固件 BIN 不可用", error.localizedDescription)
+                    self.vlog("firmware prepare failed: \(error.localizedDescription)")
+                    if ProcessInfo.processInfo.environment["AE5I_AUTOSTART"] != "1" {
+                        self.showAlert("固件 BIN 不可用", error.localizedDescription)
+                    }
                 }
             }
         }
@@ -174,5 +200,4 @@ extension AppDelegate {
         a.alertStyle = .warning
         a.runModal()
     }
-
 }

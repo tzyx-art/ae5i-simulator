@@ -7,6 +7,7 @@
   <key>CFBundleVersion</key><string>2.1</string>
   <key>CFBundleShortVersionString</key><string>2.1</string>
   <key>CFBundleExecutable</key><string>AE5iViewer</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>NSHighResolutionCapable</key><true/>

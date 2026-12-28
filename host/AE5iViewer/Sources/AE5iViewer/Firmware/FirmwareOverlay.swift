@@ -1,7 +1,5 @@
 import Foundation
 
-import Foundation
-
 struct GeminiPartition {
     let name: String
     let payloadOffset: Int
@@ -20,17 +18,36 @@ enum FirmwareOverlayError: LocalizedError {
     case notGemini(String)
     case badOffset(String)
     case unsquashfs(String)
+    case missingPart(String)
+    case badRuntime(String)
 
     var errorDescription: String? {
         switch self {
         case .notGemini(let s): return "不是可识别的 AE5i GEMINI 固件：\(s)"
         case .badOffset(let s): return "固件结构异常：\(s)"
         case .unsquashfs(let s): return "解包固件分区失败：\(s)"
+        case .missingPart(let s): return "固件缺少必需分区：\(s)"
+        case .badRuntime(let s): return "模拟器运行时文件缺失：\(s)"
         }
     }
 }
 
+/// 纯模拟器 initramfs 构建器：
+/// 只从用户选择的 BIN 中取 rootfs./spsdk./spapp. 三个应用分区，与模拟器平台文件、插件运行库合成
+/// 一份完整 initramfs。不内置任何固件应用层，因此加载哪个 BIN 就运行哪个 BIN 自己的 Launcher/UI/库。
 final class FirmwareOverlayBuilder {
+    enum EntryKind {
+        case dir(mode: Int)
+        case file(src: URL, mode: Int, size: Int)
+        case symlink(target: String)
+        case inlineFile(mode: Int, data: Data)
+    }
+
+    struct Entry {
+        let path: String
+        let kind: EntryKind
+    }
+
     static func le32(_ d: Data, _ off: Int) -> UInt32 {
         return UInt32(d[d.startIndex + off])
             | (UInt32(d[d.startIndex + off + 1]) << 8)
@@ -123,37 +140,136 @@ final class FirmwareOverlayBuilder {
         return out
     }
 
-    private static func writeCPIOEntry(_ out: FileHandle, name: String, ino: Int, mode: Int, data: Data) throws {
+    private static func normalize(_ rel: String) -> String {
+        var s = rel
+        while s.hasPrefix("./") { s.removeFirst(2) }
+        while s.hasPrefix("/") { s.removeFirst() }
+        return s
+    }
+
+    private static func parentPaths(of path: String) -> [String] {
+        let comps = path.split(separator: "/").map(String.init)
+        guard comps.count > 1 else { return [] }
+        var out: [String] = []
+        var cur = ""
+        for c in comps.dropLast() {
+            cur = cur.isEmpty ? c : cur + "/" + c
+            out.append(cur)
+        }
+        return out
+    }
+
+    private static func ensureParents(_ path: String, in manifest: inout [String: Entry]) {
+        for p in parentPaths(of: path) where manifest[p] == nil {
+            manifest[p] = Entry(path: p, kind: .dir(mode: 0o755))
+        }
+    }
+
+    private static func addExistingPath(_ src: URL, guestPath: String, manifest: inout [String: Entry]) {
+        let path = normalize(guestPath)
+        guard !path.isEmpty else { return }
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: src.path), let type = attrs[.type] as? FileAttributeType else { return }
+        switch type {
+        case .typeDirectory:
+            ensureParents(path, in: &manifest)
+            manifest[path] = Entry(path: path, kind: .dir(mode: 0o755))
+        case .typeSymbolicLink:
+            let target = (try? fm.destinationOfSymbolicLink(atPath: src.path)) ?? ""
+            ensureParents(path, in: &manifest)
+            manifest[path] = Entry(path: path, kind: .symlink(target: target))
+        case .typeRegular:
+            let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
+            let perm = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0o644
+            ensureParents(path, in: &manifest)
+            manifest[path] = Entry(path: path, kind: .file(src: src, mode: 0o100000 | (perm & 0o7777), size: size))
+        default:
+            break
+        }
+    }
+
+    private static func addTree(_ root: URL, guestPrefix: String, manifest: inout [String: Entry],
+                                skip: (String) -> Bool = { _ in false }) {
+        let fm = FileManager.default
+        let prefix = normalize(guestPrefix)
+        guard let subpaths = try? fm.subpathsOfDirectory(atPath: root.path) else { return }
+        for raw in subpaths {
+            let rel = normalize(raw)
+            if rel.isEmpty || skip(rel) { continue }
+            let gp = prefix.isEmpty ? rel : prefix + "/" + rel
+            addExistingPath(root.appendingPathComponent(raw), guestPath: gp, manifest: &manifest)
+        }
+    }
+
+    private static func addFileOverride(_ src: URL, guestPath: String, manifest: inout [String: Entry]) {
+        guard FileManager.default.fileExists(atPath: src.path) else { return }
+        addExistingPath(src, guestPath: guestPath, manifest: &manifest)
+    }
+
+    private static func writeCPIOHeader(_ out: FileHandle, name: String, ino: Int, mode: Int, size: Int, nlink: Int) throws {
         let nameBytes = Array(name.utf8) + [0]
-        let namesize = nameBytes.count
         let header = String(format: "070701%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x",
-                            ino, mode, 0, 0, 1, 0, data.count, 0, 0, 0, 0, namesize, 0)
+                            ino, mode, 0, 0, nlink, 0, size, 0, 0, 0, 0, nameBytes.count, 0)
         var blob = Data(header.utf8)
         blob.append(contentsOf: nameBytes)
-        while blob.count % 4 != 0 { blob.append(0) }
-        blob.append(data)
         while blob.count % 4 != 0 { blob.append(0) }
         try out.write(contentsOf: blob)
     }
 
-    private static func appendFile(_ out: FileHandle, src: URL, guestPath: String, ino: inout Int) throws {
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: src.path, isDirectory: &isDir), !isDir.boolValue else { return }
-        let attrs = try FileManager.default.attributesOfItem(atPath: src.path)
-        let perm = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0o644
-        let mode = 0o100000 | (perm & 0o7777)
-        let data = try Data(contentsOf: src, options: [.mappedIfSafe])
-        try writeCPIOEntry(out, name: guestPath, ino: ino, mode: mode, data: data)
-        ino += 1
+    private static func writeEntry(_ out: FileHandle, entry: Entry, ino: Int) throws {
+        switch entry.kind {
+        case .dir(let mode):
+            try writeCPIOHeader(out, name: entry.path, ino: ino, mode: 0o040000 | (mode & 0o7777), size: 0, nlink: 2)
+        case .symlink(let target):
+            let data = Data(target.utf8)
+            try writeCPIOHeader(out, name: entry.path, ino: ino, mode: 0o120000 | 0o777, size: data.count, nlink: 1)
+            try out.write(contentsOf: data)
+            let pad = (4 - data.count % 4) % 4
+            if pad > 0 { try out.write(contentsOf: Data(count: pad)) }
+        case .inlineFile(let perm, let data):
+            try writeCPIOHeader(out, name: entry.path, ino: ino, mode: 0o100000 | (perm & 0o7777), size: data.count, nlink: 1)
+            try out.write(contentsOf: data)
+            let pad = (4 - data.count % 4) % 4
+            if pad > 0 { try out.write(contentsOf: Data(count: pad)) }
+        case .file(let src, let mode, let size):
+            try writeCPIOHeader(out, name: entry.path, ino: ino, mode: mode, size: size, nlink: 1)
+            let inFh = try FileHandle(forReadingFrom: src)
+            defer { try? inFh.close() }
+            var remaining = size
+            while remaining > 0 {
+                let want = min(remaining, 1024 * 1024)
+                guard let chunk = try inFh.read(upToCount: want), !chunk.isEmpty else { break }
+                try out.write(contentsOf: chunk)
+                remaining -= chunk.count
+            }
+            if remaining != 0 {
+                throw FirmwareOverlayError.badOffset("读取 \(src.lastPathComponent) 不足 \(remaining) 字节")
+            }
+            let pad = (4 - size % 4) % 4
+            if pad > 0 { try out.write(contentsOf: Data(count: pad)) }
+        }
     }
 
-    /// 取 GEMINI 的 spsdk./spapp. 分区中影响应用层的关键文件，做成追加式 initramfs 覆盖层。
-    /// 说明：这是应用层模拟覆盖（UI 预加载库/资产/活动/模块/动画），不是执行 BIN 里的内核驱动。
-    static func buildOverlay(bin: URL, baseInitramfs: URL, toolsDir: URL, workDir: URL,
+    /// 从用户 BIN 的 rootfs./spsdk./spapp. 三个分区合成完整模拟器 initramfs。
+    /// - runtimeDir: 含 init + usr/local/lib/libae5i_sim_core.so + plugins 的目录
+    /// - platformDir: 含 bin/dropbear、lib/fakeprop.so、lib/ipcshim.so、root/.ssh/authorized_keys 的目录
+    static func buildOverlay(bin: URL, runtimeDir: URL, platformDir: URL, toolsDir: URL, workDir: URL,
                              progress: @escaping (String) -> Void) throws -> URL {
         let info = try inspect(bin)
-        progress("固件 \(info.software) / SDK \(info.sdk)，正在解包 spsdk/spapp…")
         let fm = FileManager.default
+        let runtimeInit = runtimeDir.appendingPathComponent("init")
+        let runtimeCore = runtimeDir.appendingPathComponent("usr/local/lib/libae5i_sim_core.so")
+        let runtimePlugins = runtimeDir.appendingPathComponent("usr/local/lib/ae5i-sim/plugins")
+        guard fm.isExecutableFile(atPath: runtimeInit.path),
+              fm.fileExists(atPath: runtimeCore.path),
+              fm.fileExists(atPath: runtimePlugins.path) else {
+            throw FirmwareOverlayError.badRuntime(runtimeDir.path)
+        }
+        guard fm.fileExists(atPath: platformDir.appendingPathComponent("bin/dropbear").path) else {
+            throw FirmwareOverlayError.badRuntime(platformDir.path)
+        }
+
+        progress("固件 \(info.software) / SDK \(info.sdk)，正在解包 rootfs / spsdk / spapp…")
         try? fm.removeItem(at: workDir)
         try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
 
@@ -164,58 +280,90 @@ final class FirmwareOverlayBuilder {
             ? ["DYLD_LIBRARY_PATH": libDir.path] : nil
 
         var trees: [String: URL] = [:]
-        for partName in ["spsdk.", "spapp."] {
-            guard let part = info.partitions.first(where: { $0.name == partName }) else { continue }
-            let payload = workDir.appendingPathComponent(partName.replacingOccurrences(of: ".", with: "") + ".squashfs")
-            let tree = workDir.appendingPathComponent(partName.replacingOccurrences(of: ".", with: "") + ".tree")
+        for partName in ["rootfs.", "spsdk.", "spapp."] {
+            guard let part = info.partitions.first(where: { $0.name == partName || $0.name == String(partName.dropLast()) }) else {
+                throw FirmwareOverlayError.missingPart(partName)
+            }
+            let key = String(partName.dropLast())
+            let payload = workDir.appendingPathComponent("\(key).squashfs")
+            let tree = workDir.appendingPathComponent("\(key).tree")
             try copySlice(from: bin, offset: part.payloadOffset, length: part.length, to: payload)
             _ = try runTool(unsqExe, args: ["-no-progress", "-no-xattrs", "-d", tree.path, payload.path], env: env)
             try? fm.removeItem(at: payload)
-            trees[partName] = tree
+            trees[key] = tree
         }
 
-        let out = workDir.appendingPathComponent("initramfs-with-fw.cpio")
-        try fm.copyItem(at: baseInitramfs, to: out)
+        var manifest: [String: Entry] = [:]
+        // 1. 固件 rootfs（跳过其 /init，改由模拟器 init 接管）
+        if let root = trees["rootfs"] {
+            addTree(root, guestPrefix: "", manifest: &manifest, skip: { rel in rel == "init" })
+        }
+        // 2. 固件应用层：spapp -> /tmp/sp/application（/application 软链指向它）
+        if let app = trees["spapp"] {
+            addTree(app, guestPrefix: "tmp/sp/application", manifest: &manifest)
+        }
+        // 3. 固件 SDK 层：spsdk -> /tmp/sp/usr/local（/usr/local 软链指向它）
+        if let sdk = trees["spsdk"] {
+            addTree(sdk, guestPrefix: "tmp/sp/usr/local", manifest: &manifest)
+        }
+        // 4. 运行目录
+        for d in ["tmp", "tmp/sp", "tmp/sp/log", "tmp/sp/etc", "tmp/sp/home",
+                  "tmp/sp/media", "tmp/sp/media/flash", "tmp/sp/media/flash/userdata", "tmp/sp/media/flash/nvm",
+                  "tmp/sp/mnt", "tmp/sp/modules", "tmp/sp/root", "tmp/sp/system", "tmp/sp/var"] {
+            ensureParents(d, in: &manifest)
+            if manifest[d] == nil { manifest[d] = Entry(path: d, kind: .dir(mode: 0o755)) }
+        }
+        // 5. 模拟器平台文件（dropbear / fakeprop / ipcshim / authorized_keys）
+        addTree(platformDir, guestPrefix: "", manifest: &manifest)
+        // 6. 模拟器插件运行时（核心库与插件覆盖进 spsdk 的 usr/local/lib）
+        addExistingPath(runtimeInit, guestPath: "init", manifest: &manifest)
+        addFileOverride(runtimeCore, guestPath: "tmp/sp/usr/local/lib/libae5i_sim_core.so", manifest: &manifest)
+        if let pluginFiles = try? fm.contentsOfDirectory(at: runtimePlugins, includingPropertiesForKeys: nil) {
+            for p in pluginFiles where p.pathExtension == "so" {
+                addFileOverride(p, guestPath: "tmp/sp/usr/local/lib/ae5i-sim/plugins/" + p.lastPathComponent, manifest: &manifest)
+            }
+        }
+        // 7. 开机动画使用固件自带 bootanim.zpk（若存在）
+        if let boot = manifest["tmp/sp/application/assets/bootanim.zpk"] {
+            ensureParents("tmp/sp/bootanim.zpk", in: &manifest)
+            manifest["tmp/sp/bootanim.zpk"] = Entry(path: "tmp/sp/bootanim.zpk", kind: boot.kind)
+        }
+        // 8. 固件自身带 zlink UI 皮肤时，按旧模拟器约定激活（官方固件无此目录，不受影响）
+        if manifest["tmp/sp/usr/local/share/zlink-ui/assets.pack"] != nil {
+            manifest["tmp/sp/media/flash/userdata/.zlink-ui-active"] = Entry(
+                path: "tmp/sp/media/flash/userdata/.zlink-ui-active",
+                kind: .inlineFile(mode: 0o644, data: Data()))
+        }
+
+        let out = workDir.appendingPathComponent("initramfs-from-firmware.cpio")
+        fm.createFile(atPath: out.path, contents: nil)
         let fh = try FileHandle(forWritingTo: out)
-        defer { try? fh.close() }
-        let end = try fh.seekToEnd()
-        if end % 4 != 0 {
-            try fh.write(contentsOf: Data(count: Int(4 - (end % 4))))
-        }
-        var ino = 90000
-
-        if let sdk = trees["spsdk."] {
-            let rels = ["lib/libae5settings.so", "share/zlink-ui/assets.pack", "share/zlink-ui/assets.idx",
-                        "bin/zlink-logd", "sdkinfo.rc"]
-            for rel in rels {
-                let src = sdk.appendingPathComponent(rel)
-                try appendFile(fh, src: src, guestPath: "tmp/sp/usr/local/" + rel, ino: &ino)
-            }
-        }
-        if let app = trees["spapp."] {
-            let rels = ["lib/activity/default/libdashclustoractivity.so",
-                        "lib/activity/libcfeasyconnect.so",
-                        "lib/module/default/libmcucommodule.so",
-                        "assets/bootanim.zpk", "assets/shift_anim.zpk", "assets/shift_anim_ed.zpk"]
-            for rel in rels {
-                let src = app.appendingPathComponent(rel)
-                try appendFile(fh, src: src, guestPath: "tmp/sp/application/" + rel, ino: &ino)
-            }
-            let boot = app.appendingPathComponent("assets/bootanim.zpk")
-            try appendFile(fh, src: boot, guestPath: "tmp/sp/bootanim.zpk", ino: &ino)
+        var count = 0
+        var ino = 1000
+        for path in manifest.keys.sorted() {
+            guard let e = manifest[path] else { continue }
+            ino += 1
+            try writeEntry(fh, entry: e, ino: ino)
+            count += 1
         }
         // trailer
-        let trailerName = Array("TRAILER!!!".utf8) + [0]
+        let trailer = "TRAILER!!!"
+        let nameBytes = Array(trailer.utf8) + [0]
         let th = String(format: "070701%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x",
-                        99999, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, trailerName.count, 0)
+                        ino + 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, nameBytes.count, 0)
         var tb = Data(th.utf8)
-        tb.append(contentsOf: trailerName)
+        tb.append(contentsOf: nameBytes)
         while tb.count % 4 != 0 { tb.append(0) }
         try fh.write(contentsOf: tb)
         try fh.synchronize()
-        progress("固件覆盖层已生成（\(ino - 90000) 个文件），启动时使用该 BIN 的应用层")
-        try? fm.removeItem(at: workDir.appendingPathComponent("spsdk.tree"))
-        try? fm.removeItem(at: workDir.appendingPathComponent("spapp.tree"))
+        try? fh.close()
+        let attrs = try fm.attributesOfItem(atPath: out.path)
+        let bytes = (attrs[.size] as? NSNumber)?.intValue ?? 0
+        progress("已由固件生成 initramfs（\(count) 项，\(bytes / 1048576) MB）")
+        // 清理解包树
+        for key in ["rootfs", "spsdk", "spapp"] {
+            if let t = trees[key] { try? fm.removeItem(at: t) }
+        }
         return out
     }
 }

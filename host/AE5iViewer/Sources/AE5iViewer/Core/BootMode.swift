@@ -1,27 +1,22 @@
 import Foundation
 
+/// 只有两种模式：
+/// - realFirmware：原样运行固件的 CFCP 访问行为；固件自身有 bug（如二次 open 毒 fd）会自然复现。
+/// - simulatedHardware：模拟底层硬件（CFCP 兼容返回），由用户在面板上的油门/刹车/灯光/档位等操作提供硬件数据。
 enum BootMode: Int, CaseIterable {
-    case faithful = 1
-    case compatible = 2
-    case demo = 3
-    case disabled = 0
+    case realFirmware = 1
+    case simulatedHardware = 2
 
     var title: String {
         switch self {
-        case .faithful: return "真实故障复现（CFCP 二次 open → oops）"
-        case .compatible: return "交互兼容（实时数据 + 按键）"
-        case .demo: return "假数据演示（qzuidemo=1）"
-        case .disabled: return "关闭车辆桩（无 CFCP）"
+        case .realFirmware: return "真实固件（原样运行，含固件自身缺陷）"
+        case .simulatedHardware: return "假数据（模拟底层硬件数据）"
         }
     }
     var sim: Int {
         switch self {
-        case .faithful: return 1
-        case .compatible: return 2
-        case .demo: return 0
-        case .disabled: return 0
+        case .realFirmware: return 1
+        case .simulatedHardware: return 2
         }
     }
-    var demoFlag: Int { self == .demo ? 1 : 0 }
 }
-
