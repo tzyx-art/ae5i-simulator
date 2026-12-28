@@ -1,0 +1,27 @@
+# 构建产物
+build/
+dist/
+*.o
+*.dylib
+.DS_Store
+
+# 不提交的专有/大体积外部依赖（由使用者本地准备）
+external/
+assets/vm/
+assets/qemu/
+assets/tools/
+*.cpio
+*.cpio.gz
+*.bin
+*.BIN
+*.dmg
+
+# 本地密钥
+*.pem
+*_ed25519
+sim_ed25519
+
+# SwiftPM
+.build/
+host/AE5iViewer/.build/
+Package.resolved

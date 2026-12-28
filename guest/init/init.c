@@ -1,0 +1,906 @@
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <sys/reboot.h>
+#include <signal.h>
+#include <errno.h>
+#include <sys/ioctl.h>
+#include <sys/sysmacros.h>
+#include <time.h>
+#include <sys/mman.h>
+#include <linux/fb.h>
+
+#define BINDERFS_MAX_NAME 255
+struct binderfs_device {
+    char name[BINDERFS_MAX_NAME + 1];
+    unsigned int major;
+    unsigned int minor;
+};
+#define BINDER_CTL_ADD _IOWR('b', 1, struct binderfs_device)
+static void logmsg(const char *s);
+static int wait_scale = 0; /* 默认不等待：车机式快速启动；可用 cmdline qwait_scale=100 复现旧行为 */
+static int defer_services = 1; /* 默认把非首帧必需服务（as_server/device_server）延后到首帧后启动；qdefer=0 关闭 */
+static int ui_mode = 0; /* 0=原厂 Launcher（默认，WS 预加载库宿主）, 1=zui 原型, 2=zui2 原型；cmdline qzui=0/1/2 */
+/* cmdline qcfcpsim=0 关闭；=1 忠实复现原厂驱动二次 open 毒 fd+oops；=2 兼容模式（所有 open 都可用，便于验证按键/车辆数据链路） */
+static int cfcp_sim = 1;
+static int early_launcher = 1; /* cmdline qearly=0 时等开机动画结束再起 Launcher，贴近实机首帧时序 */
+static int enable_ssh = 0; /* QEMU 调试用：cmdline qssh=1 时启动 dropbear（slirp 10.0.2.15:22） */
+static int enable_carplay = 0; /* cmdline qcarplay=1 时拉起 zcarplayd（AirPlay 接收端 + MFi 就绪） */
+static int services_started = 0;
+
+static void setup_binderfs(void) {
+    mkdir("/dev/binderfs", 0755);
+    if (mount("binder", "/dev/binderfs", "binder", 0, NULL) < 0) {
+        char b[128];
+        snprintf(b, sizeof b, "[qinit] mount binderfs failed: %s\n", strerror(errno));
+        logmsg(b);
+        return;
+    }
+    int ctl = open("/dev/binderfs/binder-control", O_RDWR);
+    if (ctl < 0) { logmsg("[qinit] open binder-control failed\n"); return; }
+    struct binderfs_device bd; memset(&bd, 0, sizeof bd);
+    strcpy(bd.name, "binder");
+    if (ioctl(ctl, BINDER_CTL_ADD, &bd) < 0) {
+        char b[160];
+        snprintf(b, sizeof b, "[qinit] BINDER_CTL_ADD failed: %s, try existing node\n", strerror(errno));
+        logmsg(b);
+    }
+    close(ctl);
+    struct stat st;
+    if (stat("/dev/binderfs/binder", &st) == 0) {
+        unlink("/dev/binder");
+        symlink("/dev/binderfs/binder", "/dev/binder");
+        logmsg("[qinit] /dev/binder -> /dev/binderfs/binder\n");
+    } else {
+        logmsg("[qinit] /dev/binderfs/binder stat failed\n");
+    }
+}
+
+static const char *base_env[] = {
+    "PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/bin:/usr/local/qt/bin:/application/bin",
+    "HOME=/root",
+    "LD_LIBRARY_PATH=/media/flash/nvm/lib:/lib:/usr/lib:/usr/local/lib:/usr/local/qt/lib:/system/lib:/system/qt/lib:/application/lib:/apps/lib:/application/lib/module/default:/application/lib/module",
+    "LD_PRELOAD=/lib/fakeprop.so /lib/ipcshim.so",
+    "QT_QPA_PLATFORM=linuxfb",
+    "QT_QPA_PLATFORM_PLUGIN_PATH=/usr/local/qt/plugins",
+    "QT_QPA_DFB_ENHANCE=2",
+    "TSLIB_PLUGINDIR=/usr/local/lib/ts",
+    "TSLIB_CONFFILE=/usr/local/etc/ts.conf",
+    "TSLIB_FBDEVICE=/dev/fb0",
+    "TSLIB_TSDEVICE=/dev/input/event1",
+    "QT_QPA_FONTDIR=/application/fonts",
+    "QT_QPA_EVDEV_KEYBOARD_PARAMETERS=/dev/input/event0:keymap=/application/keymap/keymap.data",
+    "QT_QPA_GENERIC_PLUGINS=evdevkeyboard",
+    "DFBARGS=pixelformat=ARGB,fbdev=/dev/fb0,no-cursor-updates,vsync-after,linux-input-devices=tslib,tslib-devices=/dev/input/event1,quiet,flip-wait,wm-fullscreen-updates,module-dir=/usr/local/lib/directfb-1.6-0-pure,no-sighandler,no-vt",
+    "ALLOC_NO_PRINT=1",
+    "DFB_CRASH_OUTPUT=/tmp/sp/log/dfb_crash.dump",
+    "AUDIO_MAIN_STREAM_ID=1",
+    "USE_NEW_MAIN_AUDIO_SOURCE_MANAGEMENT=1",
+    "SHOW_GEMINI_TIMESTAMP=0",
+    "LD_HWCAP_MASK=0x00000000",
+    "SDK_LATE_START=init.svc.bluetooth_server;init.svc.asserver;init.svc.vsserver",
+    "SDK_STEP1_START=init.svc.servicemanager;init.svc.resourcemanager",
+    "AE5_CFCP_SIM=1",
+    NULL
+};
+
+static char *envp[128];
+static char *launcher_envp[128];
+static int nenv = 0;
+
+static void addenv(const char *s) { envp[nenv++] = strdup(s); envp[nenv] = NULL; }
+
+/* WS 库只注入 Launcher 进程，避免其它原厂服务也拉起 Qt；其余进程保持原环境。 */
+static void build_launcher_env(void) {
+    for (int i = 0; i < nenv; ++i) {
+        if (strncmp(envp[i], "LD_PRELOAD=", 11) == 0) {
+            char buf[512];
+            snprintf(buf, sizeof buf,
+                     "LD_PRELOAD=/usr/local/lib/libae5i_sim_core.so /usr/local/lib/libae5settings.so %s",
+                     envp[i] + 11);
+            launcher_envp[i] = strdup(buf);
+        } else {
+            launcher_envp[i] = strdup(envp[i]);
+        }
+    }
+    launcher_envp[nenv] = NULL;
+}
+
+static double mono_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static void touch_file(const char *path) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) close(fd);
+}
+
+static void logmsg(const char *s) {
+    char buf[512];
+    snprintf(buf, sizeof buf, "[%9.3f] %s", mono_sec(), s);
+    int fd = open("/dev/console", O_WRONLY);
+    if (fd < 0) fd = 1;
+    write(fd, buf, strlen(buf));
+    if (fd > 2) close(fd);
+}
+
+static void load_wait_scale(void) {
+    char buf[1024];
+    int fd = open("/proc/cmdline", O_RDONLY);
+    if (fd < 0) return;
+    int n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return;
+    buf[n] = 0;
+    char *p = strstr(buf, "qwait_scale=");
+    if (p) {
+        int v = atoi(p + 12);
+        if (v < 0) v = 0;
+        if (v > 100) v = 100;
+        wait_scale = v;
+    }
+    defer_services = (wait_scale == 0) ? 1 : 0;
+    p = strstr(buf, "qdefer=");
+    if (p) {
+        defer_services = atoi(p + 7) != 0;
+    }
+    p = strstr(buf, "qlauncher=");
+    if (p && strncmp(p + 10, "orig", 4) == 0) {
+        ui_mode = 0;
+    }
+    p = strstr(buf, "qzui=");
+    if (p) {
+        ui_mode = atoi(p + 5);
+        if (ui_mode < 0 || ui_mode > 2) ui_mode = 1;
+    }
+    p = strstr(buf, "qssh=");
+    if (p) enable_ssh = atoi(p + 5) != 0;
+    p = strstr(buf, "qcarplay=");
+    if (p) enable_carplay = atoi(p + 9) != 0;
+    p = strstr(buf, "qcfcpsim=");
+    if (p) { cfcp_sim = atoi(p + 9); if (cfcp_sim < 0) cfcp_sim = 0; if (cfcp_sim > 2) cfcp_sim = 2; }
+    p = strstr(buf, "qearly=");
+    if (p) early_launcher = atoi(p + 7) != 0;
+}
+
+static void qsleep(int ms) {
+    int scaled = ms * wait_scale / 100;
+    if (scaled > 0) usleep((useconds_t)scaled * 1000);
+}
+
+static pid_t run_bg(const char *name, const char *path, const char *logpath);
+
+static void start_deferred_services(void) {
+    if (services_started) return;
+    services_started = 1;
+    char b[128];
+    snprintf(b, sizeof b, "[qinit] deferred_start ms=%.1f\n", mono_sec() * 1000.0);
+    logmsg(b);
+    nice(5); /* 首帧已出，后台服务低优先级错峰拉起，避免抢 UI 的 CPU */
+    run_bg("as_server", "/usr/local/bin/as_server", "/tmp/sp/log/as_server.log");
+    usleep(150000);
+    run_bg("device_server", "/usr/local/bin/device_server", "/tmp/sp/log/device_server.log");
+}
+
+/* CarPlay 接收端：仅 qcarplay=1 时启用。
+ *
+ * zcarplayd 是 rt-carplay 的 AirPlay 接收宿主，带 MFi provider：iPhone 经 Wi-Fi
+ * 送屏幕流（及真 CarPlay 会话的 /auth-setup MFiSAP 认证）到车机。参数多且含证书
+ * 路径，execve 逐个传 cumbersome，统一走 /application/bin/start_carplayd.sh 包装。
+ * 首帧之后、nice(5) 低优先级拉起，避免抢 UI 的 CPU。
+ * 注意：AE5i 上真 CarPlay 自动激活仍需蓝牙引导段（发 0x4301），该段在 Linux
+ * 上走不通（无标准 BT 栈）——本开关只让 AirPlay 接收段就绪，见接入计划文档。
+ */
+static void spawn_carplayd(void) {
+    const char *script = "/application/bin/start_carplayd.sh";
+    if (!enable_carplay) return;
+    if (access(script, X_OK) != 0) {
+        logmsg("[qinit] qcarplay=1 but start_carplayd.sh missing\n");
+        return;
+    }
+    nice(5);
+    run_bg("zcarplayd", script, "/tmp/sp/log/zcarplayd.log");
+}
+
+/* QEMU 调试通道：仅 qssh=1 时启用，配置 slirp 网卡并拉起只在本地 127.0.0.1 端口转发的 dropbear。 */
+static void spawn_ssh_debug(void) {
+    if (!enable_ssh) return;
+    if (access("/bin/dropbear", X_OK) != 0) {
+        logmsg("[qinit] qssh=1 but /bin/dropbear missing\n");
+        return;
+    }
+    mkdir("/etc/dropbear", 0700);
+    pid_t p = fork();
+    if (p == 0) {
+        setsid();
+        int logfd = open("/tmp/sp/log/dropbear.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (logfd >= 0) { dup2(logfd, 1); dup2(logfd, 2); if (logfd > 2) close(logfd); }
+        int nullfd = open("/dev/null", O_RDONLY);
+        if (nullfd >= 0) { dup2(nullfd, 0); if (nullfd > 0) close(nullfd); }
+        /* QEMU user-mode 网络固定网段：guest 10.0.2.15/24，host 通过 hostfwd 访问 */
+        pid_t c = fork();
+        if (c == 0) {
+            setsid();
+            execl("/bin/busybox", "busybox", "ifconfig", "eth0", "10.0.2.15", "netmask", "255.255.255.0", "up", (char *)NULL);
+            _exit(127);
+        }
+        if (c > 0) { int st; waitpid(c, &st, 0); }
+        execl("/bin/dropbear", "dropbear", "-R", "-F", "-p", "22",
+              "-P", "/tmp/sp/log/dropbear.pid", (char *)NULL);
+        _exit(127);
+    }
+    char b[128];
+    snprintf(b, sizeof b, "[qinit] started dropbear pid=%d\n", p);
+    logmsg(b);
+}
+
+/* zui 模式：UI 极轻量，先拉起 UI 再启动原厂后台服务，保留车辆/音频/投屏硬解等能力 */
+static void start_all_services(void) {
+    if (services_started) return;
+    services_started = 1;
+    logmsg("[qinit] starting services (zui mode)\n");
+    run_bg("servicemanager", "/usr/local/bin/servicemanager", "/tmp/sp/log/servicemanager.log");
+    run_bg("resourcemanager", "/usr/local/bin/resourcemanager", "/tmp/sp/log/resourcemanager.log");
+    run_bg("pfc_server", "/usr/local/bin/pfc_server", "/tmp/sp/log/pfc_server.log");
+    run_bg("vs_server", "/usr/local/bin/vs_server", "/tmp/sp/log/vs_server.log");
+    run_bg("as_server", "/usr/local/bin/as_server", "/tmp/sp/log/as_server.log");
+    run_bg("device_server", "/usr/local/bin/device_server", "/tmp/sp/log/device_server.log");
+}
+
+/* 静态开机画面调色板：纯黑 / 深灰 / 浅灰 / 纯白（极简黑白 4 级灰阶） */
+static const unsigned int bootlogo_pal[4] = {
+    0x00000000u, 0x00555555u, 0x00AAAAAAu, 0x00FFFFFFu,
+};
+
+typedef struct {
+    unsigned long w, h, stride;
+    int fmt; /* 1 = ZLG1 4 色 2bpp；2 = ZLG2 RGB565 */
+    unsigned char *buf;
+} BootLogo;
+
+static unsigned short rgb565(unsigned int c) {
+    unsigned int r = (c >> 16) & 0xff, g = (c >> 8) & 0xff, b = c & 0xff;
+    return (unsigned short)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+}
+
+static int load_bootlogo(BootLogo *l) {
+    memset(l, 0, sizeof *l);
+    int fd = open("/tmp/sp/bootlogo.bin", O_RDONLY);
+    if (fd < 0) return -1;
+    unsigned char hdr[16];
+    if (read(fd, hdr, 16) != 16) { close(fd); return -1; }
+    if (memcmp(hdr, "ZLG1", 4) == 0) l->fmt = 1;
+    else if (memcmp(hdr, "ZLG2", 4) == 0) l->fmt = 2;
+    else { close(fd); return -1; }
+    l->w = hdr[4] | (hdr[5] << 8) | (hdr[6] << 16) | ((unsigned long)hdr[7] << 24);
+    l->h = hdr[8] | (hdr[9] << 8) | (hdr[10] << 16) | ((unsigned long)hdr[11] << 24);
+    if (l->w == 0 || l->h == 0 || l->w > 4096 || l->h > 4096) { close(fd); return -1; }
+    if (l->fmt == 1) {
+        if (l->w & 3) { close(fd); return -1; }
+        l->stride = (l->w * 2 + 7) / 8;
+    } else {
+        if ((l->w & 1) || l->w > 4096 / 2) { close(fd); return -1; }
+        l->stride = l->w * 2;
+    }
+    l->buf = malloc(l->stride * l->h);
+    if (!l->buf) { close(fd); return -1; }
+    ssize_t got = 0;
+    while (got < (ssize_t)(l->stride * l->h)) {
+        ssize_t r = read(fd, l->buf + got, l->stride * l->h - got);
+        if (r <= 0) break;
+        got += r;
+    }
+    close(fd);
+    if (got != (ssize_t)(l->stride * l->h)) { free(l->buf); l->buf = NULL; return -1; }
+    return 0;
+}
+
+static unsigned int logo_expected(const BootLogo *l, unsigned long x, unsigned long y) {
+    if (l->fmt == 2) {
+        unsigned int v = ((const unsigned short *)l->buf)[y * l->w + x];
+        unsigned int r = ((v >> 11) & 0x1f) * 255 / 31;
+        unsigned int g = ((v >> 5) & 0x3f) * 255 / 63;
+        unsigned int b = (v & 0x1f) * 255 / 31;
+        return (r << 16) | (g << 8) | b;
+    }
+    unsigned char byte = l->buf[y * l->stride + (x >> 2)];
+    unsigned int q = (byte >> (6 - 2 * (x & 3))) & 3;
+    return bootlogo_pal[q];
+}
+
+static void fb_px_rgb(const unsigned char *px, int bpp, int *r, int *g, int *b) {
+    if (bpp == 2) {
+        unsigned int v = (unsigned int)px[0] | ((unsigned int)px[1] << 8);
+        *r = (int)(((v >> 11) & 0x1f) * 255 / 31);
+        *g = (int)(((v >> 5) & 0x3f) * 255 / 63);
+        *b = (int)((v & 0x1f) * 255 / 31);
+    } else {
+        *b = px[0]; *g = px[1]; *r = px[2]; /* XRGB8888 little-endian */
+    }
+}
+
+static int fb_px_is_logo(const unsigned char *px, int bpp, unsigned int color) {
+    if (bpp == 2) {
+        unsigned int a = (unsigned int)px[0] | ((unsigned int)px[1] << 8);
+        return a == (unsigned int)rgb565(color);
+    }
+    return px[0] == (color & 0xff) && px[1] == ((color >> 8) & 0xff) && px[2] == ((color >> 16) & 0xff);
+}
+
+static int logo_px_matches(const BootLogo *l, unsigned long x, unsigned long y,
+                           const unsigned char *px, int bpp) {
+    if (l->fmt == 2) {
+        unsigned int v = ((const unsigned short *)l->buf)[y * l->w + x];
+        if (bpp == 2)
+            return (((unsigned int)px[0] | ((unsigned int)px[1] << 8)) == v);
+        unsigned int r = ((v >> 11) & 0x1f) * 255 / 31;
+        unsigned int g = ((v >> 5) & 0x3f) * 255 / 63;
+        unsigned int b = (v & 0x1f) * 255 / 31;
+        int dr = (int)px[2] - (int)r, dg = (int)px[1] - (int)g, db = (int)px[0] - (int)b;
+        if (dr < 0) dr = -dr;
+        if (dg < 0) dg = -dg;
+        if (db < 0) db = -db;
+        return dr <= 8 && dg <= 8 && db <= 8;
+    }
+    return fb_px_is_logo(px, bpp, logo_expected(l, x, y));
+}
+
+
+/* ---------------- 官方开机动画（离线烘焙 ZBA1：1024x600 RGB565LE + 逐帧 LZ4） ---------------- */
+static unsigned int ba_rd32(const unsigned char *p) {
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8) |
+           ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+
+static int ba_lz4_decompress(const unsigned char *src, size_t n, unsigned char *dst, size_t outcap) {
+    size_t ip = 0, op = 0;
+    while (ip < n) {
+        unsigned char tok = src[ip++];
+        size_t lit = (size_t)(tok >> 4);
+        if (lit == 15) {
+            unsigned char b;
+            do {
+                if (ip >= n) return -1;
+                b = src[ip++];
+                lit += b;
+            } while (b == 255);
+        }
+        if (ip + lit > n || op + lit > outcap) return -1;
+        memcpy(dst + op, src + ip, lit);
+        ip += lit;
+        op += lit;
+        if (ip >= n) break;
+        if (ip + 2 > n) return -1;
+        size_t off = (size_t)src[ip] | ((size_t)src[ip + 1] << 8);
+        ip += 2;
+        if (off == 0 || off > op) return -1;
+        size_t mlen = (size_t)(tok & 15) + 4;
+        if ((tok & 15) == 15) {
+            unsigned char b;
+            do {
+                if (ip >= n) return -1;
+                b = src[ip++];
+                mlen += b;
+            } while (b == 255);
+        }
+        if (op + mlen > outcap) return -1;
+        size_t mpos = op - off;
+        if (off >= mlen) {
+            memcpy(dst + op, dst + mpos, mlen);
+        } else {
+            for (size_t k = 0; k < mlen; k++) dst[op + k] = dst[mpos + k];
+        }
+        op += mlen;
+    }
+    return op == outcap ? 0 : -1;
+}
+
+/* 播放 /tmp/sp/bootanim.zpk（官方 anm_logo 的 logo.mkv 有效运动段烘焙，30fps 19 帧约 0.6s）。
+ * 最后一帧保持到 zui2 首帧接管；资产缺失/格式不符返回 -1，由调用方回退静态官方 Logo。 */
+static int play_bootanim(void) {
+    int fd = open("/tmp/sp/bootanim.zpk", O_RDONLY);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 24) { close(fd); return -1; }
+    size_t fsz = (size_t)st.st_size;
+    unsigned char *file = malloc(fsz);
+    if (!file) { close(fd); return -1; }
+    size_t got = 0;
+    while (got < fsz) {
+        ssize_t r = read(fd, file + got, fsz - got);
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    if (got != fsz || memcmp(file, "ZBA1", 4) != 0) { free(file); return -1; }
+    unsigned int w = ba_rd32(file + 4), h = ba_rd32(file + 8);
+    unsigned int fps = ba_rd32(file + 12), nframes = ba_rd32(file + 16);
+    if (w < 1 || h < 1 || w > 2048 || h > 2048 || fps < 1 || fps > 120 ||
+        nframes < 1 || nframes > 300 || 24 + (size_t)nframes * 8 > fsz) {
+        free(file); return -1;
+    }
+    int fbfd = open("/dev/fb0", O_RDWR);
+    if (fbfd < 0) { free(file); return -1; }
+    struct fb_var_screeninfo vi;
+    memset(&vi, 0, sizeof vi);
+    if (ioctl(fbfd, FBIOGET_VSCREENINFO, &vi) < 0 ||
+        (unsigned int)vi.xres != w || (unsigned int)vi.yres != h) {
+        close(fbfd); free(file); return -1;
+    }
+    int bpp = vi.bits_per_pixel / 8;
+    if (bpp != 2 && bpp != 4) { close(fbfd); free(file); return -1; }
+    unsigned long vstride = vi.xres_virtual ? vi.xres_virtual : w;
+    unsigned long fbsz = vstride * h * (unsigned long)bpp;
+    unsigned char *m = mmap(NULL, fbsz, PROT_READ | PROT_WRITE, MAP_SHARED, fbfd, 0);
+    if (m == MAP_FAILED) { close(fbfd); free(file); return -1; }
+    size_t rawsz = (size_t)w * h * 2;
+    unsigned char *raw = malloc(rawsz);
+    if (!raw) { munmap(m, fbsz); close(fbfd); free(file); return -1; }
+
+    logmsg("[qinit] bootanim_start\n");
+    double t0 = mono_sec();
+    int fail = 0;
+    for (unsigned int i = 0; i < nframes; i++) {
+        unsigned int off = ba_rd32(file + 24 + (size_t)i * 8);
+        unsigned int csz = ba_rd32(file + 28 + (size_t)i * 8);
+        if (off > fsz || csz > fsz - off ||
+            ba_lz4_decompress(file + off, csz, raw, rawsz) != 0) { fail = 1; break; }
+        double deadline = t0 + (double)i / (double)fps;
+        for (;;) {
+            double now = mono_sec();
+            if (now >= deadline) break;
+            double wait = deadline - now;
+            if (wait > 0.002) usleep((useconds_t)((wait - 0.001) * 1e6));
+            else if (wait > 0.0002) usleep(100);
+        }
+        if (bpp == 2) {
+            for (unsigned int y = 0; y < h; y++)
+                memcpy(m + (size_t)y * vstride * 2, raw + (size_t)y * w * 2, w * 2);
+        } else {
+            for (unsigned int y = 0; y < h; y++) {
+                unsigned int *row = (unsigned int *)m + (size_t)y * vstride;
+                const unsigned char *s = raw + (size_t)y * w * 2;
+                for (unsigned int x = 0; x < w; x++) {
+                    unsigned int v = (unsigned int)s[x * 2] | ((unsigned int)s[x * 2 + 1] << 8);
+                    unsigned int r = ((v >> 11) & 0x1f) * 255 / 31;
+                    unsigned int g = ((v >> 5) & 0x3f) * 255 / 63;
+                    unsigned int b = (v & 0x1f) * 255 / 31;
+                    row[x] = (r << 16) | (g << 8) | b;
+                }
+            }
+        }
+    }
+    double elapsed = mono_sec() - t0;
+    munmap(m, fbsz);
+    close(fbfd);
+    free(raw);
+    free(file);
+    if (fail) { logmsg("[qinit] bootanim failed\n"); return -1; }
+    char b[128];
+    snprintf(b, sizeof b, "[qinit] bootanim_done frames=%u ms=%.1f\n", nframes, elapsed * 1000.0);
+    logmsg(b);
+    return 0;
+}
+
+/* 读取 /tmp/sp/bootlogo.bin 并同步绘制到 /dev/fb0（支持 RGB565 与 XRGB8888）。 */
+static int draw_bootlogo(void) {
+    BootLogo l;
+    if (load_bootlogo(&l) != 0) { logmsg("[qinit] bootlogo load failed\n"); return -1; }
+    int fbfd = open("/dev/fb0", O_RDWR);
+    if (fbfd < 0) { free(l.buf); return -1; }
+    struct fb_var_screeninfo vi;
+    memset(&vi, 0, sizeof vi);
+    if (ioctl(fbfd, FBIOGET_VSCREENINFO, &vi) < 0) { close(fbfd); free(l.buf); return -1; }
+    int bpp = vi.bits_per_pixel / 8;
+    if (vi.xres != l.w || vi.yres != l.h || (bpp != 2 && bpp != 4)) {
+        close(fbfd); free(l.buf); return -1;
+    }
+    unsigned long vstride = vi.xres_virtual ? vi.xres_virtual : l.w;
+    unsigned long size = vstride * l.h * bpp;
+    unsigned char *m = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fbfd, 0);
+    if (m == MAP_FAILED) { close(fbfd); free(l.buf); return -1; }
+    if (l.fmt == 2) {
+        const unsigned short *src = (const unsigned short *)l.buf;
+        if (bpp == 2) {
+            for (unsigned long y = 0; y < l.h; y++)
+                memcpy(m + y * vstride * 2, src + y * l.w, l.w * 2);
+        } else {
+            for (unsigned long y = 0; y < l.h; y++) {
+                unsigned int *row = (unsigned int *)m + y * vstride;
+                const unsigned short *s = src + y * l.w;
+                for (unsigned long x = 0; x < l.w; x++) {
+                    unsigned int v = s[x];
+                    unsigned int r = ((v >> 11) & 0x1f) * 255 / 31;
+                    unsigned int g = ((v >> 5) & 0x3f) * 255 / 63;
+                    unsigned int b = (v & 0x1f) * 255 / 31;
+                    row[x] = (r << 16) | (g << 8) | b;
+                }
+            }
+        }
+        munmap(m, size);
+        close(fbfd);
+        free(l.buf);
+        return 0;
+    }
+    unsigned short pal565[4];
+    for (int q = 0; q < 4; q++) pal565[q] = rgb565(bootlogo_pal[q]);
+    if (bpp == 2) {
+        for (unsigned long y = 0; y < l.h; y++) {
+            const unsigned char *src = l.buf + y * l.stride;
+            unsigned short *row = (unsigned short *)m + y * vstride;
+            for (unsigned long x4 = 0; x4 < l.w / 4; x4++) {
+                unsigned char byte = src[x4];
+                row[0] = pal565[(byte >> 6) & 3];
+                row[1] = pal565[(byte >> 4) & 3];
+                row[2] = pal565[(byte >> 2) & 3];
+                row[3] = pal565[byte & 3];
+                row += 4;
+            }
+        }
+    } else {
+        for (unsigned long y = 0; y < l.h; y++) {
+            const unsigned char *src = l.buf + y * l.stride;
+            unsigned int *row = (unsigned int *)m + y * vstride;
+            for (unsigned long x4 = 0; x4 < l.w / 4; x4++) {
+                unsigned char byte = src[x4];
+                row[0] = bootlogo_pal[(byte >> 6) & 3];
+                row[1] = bootlogo_pal[(byte >> 4) & 3];
+                row[2] = bootlogo_pal[(byte >> 2) & 3];
+                row[3] = bootlogo_pal[byte & 3];
+                row += 4;
+            }
+        }
+    }
+    munmap(m, size);
+    close(fbfd);
+    free(l.buf);
+    return 0;
+}
+
+/* Launcher 启动时会先清屏再加载 UI；检测到清屏后重绘一次静态 Logo，保证一直可见到首帧出现。 */
+static void spawn_bootlogo_guard(void) {
+    pid_t p = fork();
+    if (p != 0) return;
+    nice(5);
+    BootLogo l;
+    if (load_bootlogo(&l) != 0) _exit(1);
+    int fd = open("/dev/fb0", O_RDONLY);
+    if (fd < 0) { free(l.buf); _exit(1); }
+    struct fb_var_screeninfo vi;
+    memset(&vi, 0, sizeof vi);
+    if (ioctl(fd, FBIOGET_VSCREENINFO, &vi) < 0) { close(fd); free(l.buf); _exit(1); }
+    unsigned long xres = vi.xres ? vi.xres : 1024, yres = vi.yres ? vi.yres : 600;
+    unsigned long vstride = vi.xres_virtual ? vi.xres_virtual : xres;
+    int bpp = vi.bits_per_pixel / 8;
+    if (bpp != 2 && bpp != 4) bpp = 2;
+    unsigned long size = vstride * yres * bpp;
+    unsigned char *m = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) { close(fd); free(l.buf); _exit(1); }
+    int need_redraw = 0;
+    for (int i = 0; i < 150; i++) { /* 最多轮询 3 秒 */
+        int logo_px = 0, other_bright = 0;
+        for (unsigned long y = 8; y < yres; y += 32) {
+            for (unsigned long x = 8; x < xres; x += 32) {
+                const unsigned char *px = m + (y * vstride + x) * bpp;
+                int r, g, b, sum;
+                fb_px_rgb(px, bpp, &r, &g, &b);
+                sum = r + g + b;
+                if (sum <= 45) continue;
+                if (x < l.w && y < l.h && logo_px_matches(&l, x, y, px, bpp)) {
+                    logo_px++;
+                    continue;
+                }
+                other_bright++;
+            }
+        }
+        if (other_bright >= 4) { need_redraw = 0; break; } /* Launcher 已经开始画 UI */
+        if (logo_px == 0) { need_redraw = 1; break; }      /* 屏幕已被清黑：需要重绘 Logo */
+        usleep(20000);
+    }
+    munmap(m, size);
+    close(fd);
+    free(l.buf);
+    if (need_redraw) draw_bootlogo();
+    _exit(0);
+}
+
+static void spawn_fbprobe(void) {
+    pid_t p = fork();
+    if (p != 0) return;
+    int deferred_started = 0;
+    int fd = open("/dev/fb0", O_RDONLY);
+    if (fd < 0) {
+        logmsg("[qinit] fbprobe open failed\n");
+        if (defer_services) start_deferred_services();
+        _exit(1);
+    }
+    struct fb_var_screeninfo vi;
+    memset(&vi, 0, sizeof vi);
+    if (ioctl(fd, FBIOGET_VSCREENINFO, &vi) < 0) {
+        vi.xres = 1024; vi.yres = 600; vi.bits_per_pixel = 16;
+    }
+    unsigned long xres = vi.xres ? vi.xres : 1024;
+    unsigned long yres = vi.yres ? vi.yres : 600;
+    unsigned long vstride = vi.xres_virtual ? vi.xres_virtual : xres;
+    int bpp = vi.bits_per_pixel / 8;
+    if (bpp != 2 && bpp != 4) bpp = 2;
+    unsigned long size = vstride * yres * bpp;
+    unsigned char *m = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) {
+        logmsg("[qinit] fbprobe mmap failed\n");
+        if (defer_services) start_deferred_services();
+        _exit(1);
+    }
+    /* 预加载静态开机画面，采样时排除 Logo 像素，只认 Launcher 绘制出的异色/新增亮像素。 */
+    BootLogo l;
+    int logo_ok = (load_bootlogo(&l) == 0);
+    for (int i = 0; i < 3000; i++) {
+        int nz = 0, total = 0;
+        for (unsigned long y = 8; y < yres; y += 16) {
+            for (unsigned long x = 8; x < xres; x += 16) {
+                const unsigned char *px = m + (y * vstride + x) * bpp;
+                total++;
+                int r, g, b;
+                fb_px_rgb(px, bpp, &r, &g, &b);
+                if (r + g + b <= 45) continue;
+                if (logo_ok && x < l.w && y < l.h && logo_px_matches(&l, x, y, px, bpp))
+                    continue; /* 静态开机画面本身，不算 Launcher 首帧 */
+                nz++;
+            }
+        }
+        if (total > 0 && nz * 200 >= total * 3) { /* 1.5% 非 Logo 亮像素 */
+            char b[128];
+            snprintf(b, sizeof b, "[qinit] first_frame ms=%.1f nz=%d/%d\n", mono_sec() * 1000.0, nz, total);
+            logmsg(b);
+            if (defer_services && !deferred_started) {
+                deferred_started = 1;
+                start_deferred_services();
+            }
+            _exit(0);
+        }
+        /* 兜底：UI 3 秒仍没出首帧也拉起后台服务，避免功能永久缺失 */
+        if (defer_services && !deferred_started && i == 150) {
+            deferred_started = 1;
+            start_deferred_services();
+        }
+        usleep(20000);
+    }
+    logmsg("[qinit] first_frame timeout\n");
+    if (defer_services && !deferred_started) start_deferred_services();
+    _exit(0);
+}
+
+static pid_t run_bg_env(const char *name, const char *path, const char *logpath, char *const env[]) {
+    pid_t p = fork();
+    if (p == 0) {
+        int fd = open(logpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
+        int nfd = open("/dev/null", O_RDONLY);
+        if (nfd >= 0) { dup2(nfd, 0); if (nfd > 0) close(nfd); }
+        execve(path, (char *[]){ (char *)path, NULL }, env);
+        dprintf(2, "exec %s failed: %s\n", path, strerror(errno));
+        _exit(127);
+    }
+    char b[256];
+    snprintf(b, sizeof b, "[qinit] started %s pid=%d\n", name, p);
+    logmsg(b);
+    return p;
+}
+
+static pid_t run_bg(const char *name, const char *path, const char *logpath) {
+    return run_bg_env(name, path, logpath, envp);
+}
+
+static void copyfile(const char *src, const char *dst) {
+    int in = open(src, O_RDONLY);
+    if (in < 0) return;
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0444);
+    if (out < 0) { close(in); return; }
+    char buf[8192]; ssize_t n;
+    while ((n = read(in, buf, sizeof buf)) > 0) write(out, buf, n);
+    close(in); close(out);
+}
+
+int main(void) {
+    mount("proc", "/proc", "proc", 0, NULL);
+    mount("sysfs", "/sys", "sysfs", 0, NULL);
+    mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
+    mkdir("/dev/pts", 0755); mkdir("/dev/shm", 0777);
+    mount("devpts", "/dev/pts", "devpts", 0, NULL);
+    load_wait_scale();
+
+    int cfd = open("/dev/console", O_WRONLY);
+    if (cfd >= 0) { dup2(cfd, 0); dup2(cfd, 1); dup2(cfd, 2); if (cfd > 2) close(cfd); }
+    logmsg("[qinit] start\n");
+
+    setup_binderfs();
+    int chfd = open("/dev/chunkmem", O_RDWR | O_CREAT, 0666);
+    if (chfd >= 0) close(chfd);
+    copyfile("/etc/__properties__.bin", "/dev/__properties__");
+    chmod("/dev/__properties__", 0444);
+
+    int fd = open("/proc/sys/kernel/hostname", O_WRONLY); if (fd >= 0) { write(fd, "AE5I", 4); close(fd); }
+    fd = open("/proc/sys/kernel/randomize_va_space", O_WRONLY); if (fd >= 0) { write(fd, "0", 1); close(fd); }
+
+    char exe[4096]; ssize_t el = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (el > 0) exe[el] = 0; else strcpy(exe, "/init");
+    int eb = open("/proc/sys/kernel/core_pattern", O_WRONLY);
+    if (eb >= 0) { close(eb); }
+
+    for (int i = 0; base_env[i]; i++) {
+        if (strncmp(base_env[i], "AE5_CFCP_SIM=", 13) == 0) {
+            char cfcp_env[32];
+            snprintf(cfcp_env, sizeof cfcp_env, "AE5_CFCP_SIM=%d", cfcp_sim);
+            addenv(cfcp_env);
+        } else {
+            addenv(base_env[i]);
+        }
+    }
+    build_launcher_env();
+
+    logmsg("[qinit] devices check\n");
+    {
+        struct stat st;
+        const char *devs[] = {"/dev/binder", "/dev/fb0", "/dev/ttyAMA0", "/dev/__properties__", NULL};
+        for (int i = 0; devs[i]; i++) {
+            char b[256];
+            int r = stat(devs[i], &st);
+            snprintf(b, sizeof b, "[qinit] %s -> %s\n", devs[i], r == 0 ? "OK" : strerror(errno));
+            logmsg(b);
+        }
+    }
+
+    /* qzui=0（原厂 Launcher 宿主）时先把后台服务和 Launcher 拉起来，与 0.6s 开机动画并行，
+     * 让预算好的 LVGL 首帧在开机动画结束后立刻接管屏幕，而不是再等 Launcher 事件循环。 */
+    int launcher_early = 0;
+    pid_t launcher_pid = -1;
+    if (early_launcher && ui_mode == 0 && access("/application/bin/Launcher", X_OK) == 0) {
+        unlink("/tmp/sp/bootanim.done");
+        logmsg("[qinit] starting servicemanager (early, overlap bootanim)\n");
+        run_bg("servicemanager", "/usr/local/bin/servicemanager", "/tmp/sp/log/servicemanager.log");
+        qsleep(1000);
+        run_bg("resourcemanager", "/usr/local/bin/resourcemanager", "/tmp/sp/log/resourcemanager.log");
+        qsleep(300);
+        run_bg("pfc_server", "/usr/local/bin/pfc_server", "/tmp/sp/log/pfc_server.log");
+        qsleep(300);
+        run_bg("vs_server", "/usr/local/bin/vs_server", "/tmp/sp/log/vs_server.log");
+        qsleep(300);
+        if (!defer_services) {
+            services_started = 1;
+            run_bg("as_server", "/usr/local/bin/as_server", "/tmp/sp/log/as_server.log");
+            qsleep(300);
+            run_bg("device_server", "/usr/local/bin/device_server", "/tmp/sp/log/device_server.log");
+        }
+        qsleep(1000);
+        qsleep(2000);
+        logmsg("[qinit] starting Launcher (early, overlap bootanim)\n");
+        chdir("/application");
+        launcher_pid = run_bg_env("Launcher", "/application/bin/Launcher", "/tmp/sp/log/launcher.log", launcher_envp);
+        launcher_early = 1;
+    }
+
+    double t_logo = mono_sec();
+    int logo_rc = play_bootanim();
+    if (logo_rc != 0) logo_rc = draw_bootlogo();
+    char lb[128];
+    snprintf(lb, sizeof lb, "[qinit] bootlogo_done rc=%d ms=%.1f\n", logo_rc, mono_sec() * 1000.0 - t_logo * 1000.0);
+    logmsg(lb);
+    touch_file("/tmp/sp/bootanim.done");
+
+    pid_t ui_pid = -1;
+    const char *ui_name = NULL;
+    const char *ui_path = NULL;
+    const char *ui_log = NULL;
+    if (ui_mode == 2 && access("/application/bin/zui2", X_OK) == 0) {
+        ui_name = "zui2"; ui_path = "/application/bin/zui2"; ui_log = "/tmp/sp/log/zui2.log";
+    } else if (ui_mode == 1 && access("/application/bin/zui", X_OK) == 0) {
+        ui_name = "zui"; ui_path = "/application/bin/zui"; ui_log = "/tmp/sp/log/zui.log";
+    }
+    if (ui_name) {
+        char mb[128];
+        snprintf(mb, sizeof mb, "[qinit] starting %s (native framebuffer UI)\n", ui_name);
+        logmsg(mb);
+        chdir("/application");
+        ui_pid = run_bg(ui_name, ui_path, ui_log);
+        start_all_services();
+        /* zui2 首帧是整屏直绘，不会先清黑；不再 fork logo guard，避免重绘竞争和额外读盘 */
+        if (!(ui_mode == 2 && strcmp(ui_name, "zui2") == 0)) spawn_bootlogo_guard();
+        spawn_fbprobe();
+        logmsg("[qinit] init done, idling\n");
+    } else {
+        if (!launcher_early) {
+            logmsg("[qinit] starting servicemanager\n");
+            run_bg("servicemanager", "/usr/local/bin/servicemanager", "/tmp/sp/log/servicemanager.log");
+            qsleep(1000);
+            run_bg("resourcemanager", "/usr/local/bin/resourcemanager", "/tmp/sp/log/resourcemanager.log");
+            qsleep(300);
+            run_bg("pfc_server", "/usr/local/bin/pfc_server", "/tmp/sp/log/pfc_server.log");
+            qsleep(300);
+            run_bg("vs_server", "/usr/local/bin/vs_server", "/tmp/sp/log/vs_server.log");
+            qsleep(300);
+            if (!defer_services) {
+                services_started = 1;
+                run_bg("as_server", "/usr/local/bin/as_server", "/tmp/sp/log/as_server.log");
+                qsleep(300);
+                run_bg("device_server", "/usr/local/bin/device_server", "/tmp/sp/log/device_server.log");
+            }
+            qsleep(1000);
+            qsleep(2000);
+            logmsg("[qinit] services_ready\n");
+            logmsg("[qinit] starting Launcher\n");
+            chdir("/application");
+            launcher_pid = run_bg_env("Launcher", "/application/bin/Launcher", "/tmp/sp/log/launcher.log", launcher_envp);
+            spawn_bootlogo_guard();
+        }
+        spawn_fbprobe();
+        logmsg("[qinit] init done, idling\n");
+    }
+
+    spawn_ssh_debug();
+    spawn_carplayd();
+
+    {
+        pid_t sp = fork();
+        if (sp == 0) {
+            setsid();
+            int fd = open("/dev/ttyAMA1", O_RDWR);
+            if (fd >= 0) { dup2(fd, 0); dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
+            execl("/bin/sh", "sh", "-i", NULL);
+            _exit(1);
+        }
+        pid_t sp2 = fork();
+        if (sp2 == 0) {
+            setsid();
+            int fd = open("/dev/ttyAMA2", O_RDWR);
+            if (fd >= 0) { dup2(fd, 0); dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
+            execl("/bin/sh", "sh", "-i", NULL);
+            _exit(1);
+        }
+    }
+
+    for (;;) {
+        if (launcher_pid > 0) {
+            int st = 0;
+            pid_t r = waitpid(launcher_pid, &st, WNOHANG);
+            if (r == launcher_pid) {
+                char fb[192];
+                int sig = WIFSIGNALED(st) ? WTERMSIG(st) : 0;
+                int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+                snprintf(fb, sizeof fb, "[qinit] Launcher exited signal=%d code=%d\n", sig, code);
+                logmsg(fb);
+                int mf = open("/tmp/sp/log/launcher-exit", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (mf >= 0) {
+                    char mb[128];
+                    int ml = snprintf(mb, sizeof mb, "signal=%d code=%d\n", sig, code);
+                    write(mf, mb, (size_t)ml);
+                    close(mf);
+                }
+                launcher_pid = -1;
+            }
+        }
+        if (ui_pid > 0) {
+            int st = 0;
+            pid_t r = waitpid(ui_pid, &st, WNOHANG);
+            if (r == ui_pid) {
+                char fb[128];
+                snprintf(fb, sizeof fb, "[qinit] %s exited, fallback to Launcher\n", ui_name ? ui_name : "ui");
+                logmsg(fb);
+                start_all_services();
+                chdir("/application");
+                launcher_pid = run_bg_env("Launcher", "/application/bin/Launcher", "/tmp/sp/log/launcher.log", launcher_envp);
+                ui_pid = -1;
+            }
+        }
+        usleep(200000);
+    }
+    return 0;
+}
