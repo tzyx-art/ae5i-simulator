@@ -6,10 +6,10 @@ final class QEMUController {
     private(set) var process: Process?
     private(set) var running = false
 
-    func start(mode: BootMode, initramfs: URL) throws {
+    func start(initramfs: URL) throws {
         stop()
         let fm = FileManager.default
-        for p in [MON, SOCK_VIEW, "/tmp/ae5i-ser1.sock", "/tmp/ae5i-ser2.sock", "/tmp/ae5i-view.pid"] {
+        for p in [MON, SOCK_VIEW, SOCK_VNC, "/tmp/ae5i-ser1.sock", "/tmp/ae5i-ser2.sock", "/tmp/ae5i-view.pid"] {
             try? fm.removeItem(atPath: p)
         }
         try? fm.removeItem(atPath: CONSOLE_LOG)
@@ -29,13 +29,17 @@ final class QEMUController {
               fm.fileExists(atPath: initramfs.path) else {
             throw NSError(domain: "AE5i", code: 3, userInfo: [NSLocalizedDescriptionKey: "虚拟机内核/DTB/initramfs 不完整"])
         }
-        let append = "console=ttyAMA0,115200 root=/dev/ram rdinit=/init printk.time=1 qwait_scale=0 quiet loglevel=0 qzui=0 qearly=0 qcfcpsim=\(mode.sim)"
+        // 始终原样运行所选固件（qcfcpsim=1：保留固件自身 CFCP 行为）；
+        // 界面上的按键/油门/巡航只修改物理插件（switch/hall/controller/battery）的值。
+        // 不再使用 -icount：虚拟时钟跟着真实墙钟走，控制器加减速、50ms 轮询与实车同速，
+        // 同时避免 sleep=off 下空闲循环白烧一个宿主 CPU 核。
+        let append = "console=ttyAMA0,115200 root=/dev/ram rdinit=/init printk.time=1 qwait_scale=0 quiet loglevel=0 qzui=0 qearly=0 qcfcpsim=1"
         let p = Process()
         p.executableURL = URL(fileURLWithPath: launcher)
         p.arguments = [qemu, "-L", SimPaths.qemuLibDir, "-M", "vexpress-a9", "-cpu", "cortex-a9",
                        "-smp", "1", "-m", "512M", "-kernel", kernel.path, "-dtb", dtb.path,
                        "-initrd", initramfs.path, "-append", append,
-                       "-icount", "shift=0,align=off,sleep=off", "-display", "none",
+                       "-display", "none", "-vnc", "unix:\(SOCK_VNC)",
                        "-name", "AE5i-HMI",
                        "-monitor", "unix:\(MON),server=on,wait=off",
                        "-monitor", "unix:\(SOCK_VIEW),server=on,wait=off",

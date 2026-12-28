@@ -24,6 +24,7 @@ static void *switches_thread(void *unused) {
         int hazard = sim_control_int(g_host, "hazard", 0);
         int ready = sim_control_int(g_host, "ready", 2);
         int auto_lamp = sim_control_int(g_host, "auto_lamp", 1);
+        int cruise = sim_control_int(g_host, "cruise", 0);
         if (gear < 0) gear = 0;
         if (gear > 5) gear = 5;
         if (drive_mode < 0) drive_mode = 0;
@@ -39,6 +40,7 @@ static void *switches_thread(void *unused) {
         g_host->signal_set("switch.hazard", (double)(hazard ? 1 : 0));
         g_host->signal_set("switch.ready", (double)ready);
         g_host->signal_set("switch.auto_lamp", (double)auto_lamp);
+        g_host->signal_set("switch.cruise", (double)(cruise ? 1 : 0));
         usleep(50000);
     }
     return NULL;

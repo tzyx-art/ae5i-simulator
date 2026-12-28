@@ -38,7 +38,7 @@ func readFrame() -> (pixels: Data, black: Bool)? {
     var nonzero = 0, i = 0, samples = 0
     while i < px.count && samples < 800 {
         if px[px.startIndex + i] != 0 { nonzero += 1 }
-        i += 1009; samples += 1
+        i += 1008; samples += 1
     }
     return (px, nonzero < 15)
 }
@@ -53,3 +53,26 @@ func makeCGImage(from rgb: Data, width: Int = W, height: Int = H) -> CGImage? {
 }
 
 /// 常驻 SSH 写管道：主机侧每按一次键/拖一次滑块只往 stdin 写一行，避免反复起 ssh 进程。
+
+/// VNC 客户端回传的 32bpp BGRA 帧（内存字节 B,G,R,X）直接生成 CGImage，零转换。
+func makeBGRAImage(from bgra: Data, width: Int = W, height: Int = H) -> CGImage? {
+    guard bgra.count >= width * height * 4,
+          let provider = CGDataProvider(data: bgra as CFData) else { return nil }
+    let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue |
+                                            CGBitmapInfo.byteOrder32Little.rawValue)
+    return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                   bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                   bitmapInfo: bitmapInfo, provider: provider, decode: nil,
+                   shouldInterpolate: false, intent: .defaultIntent)
+}
+
+/// 与 HMP PPM 一致的快速采样，判断 VNC 帧是否全黑。
+func isBlackBGRA(_ bgra: Data) -> Bool {
+    var nonzero = 0, i = 0, samples = 0
+    let base = bgra.startIndex
+    while i < bgra.count && samples < 1200 {
+        if bgra[base + i] != 0 || bgra[base + i + 1] != 0 || bgra[base + i + 2] != 0 { nonzero += 1 }
+        i += 1008; samples += 1
+    }
+    return nonzero < 15
+}

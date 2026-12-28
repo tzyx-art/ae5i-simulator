@@ -47,9 +47,11 @@
 #define PROP_SET_ITEM3 0x21709303u
 #define PROP_SET_ITEM4 0x21707073u
 #define PROP_SET_ITEM6 0x21709304u
+#define PROP_CRUISE_SHOCK 0x21709603u
 
 typedef struct {
     int poison;
+    int netlink;
 } cfcp_ctx_t;
 
 static const ae5i_sim_host_t *g_host;
@@ -58,6 +60,7 @@ static int g_open_count;
 static unsigned char g_stream[8192];
 static size_t g_stream_len, g_stream_off;
 static uint64_t g_last_build_ms;
+static unsigned g_read_calls, g_read_ok, g_tx_calls, g_nl_reads, g_nl_frames;
 
 static uint64_t mono_ms(void) { return sim_mono_ms(); }
 
@@ -135,7 +138,7 @@ static void build_stream(void) {
     int phase_on = ((now / 350u) & 1u) == 0;
 
     int gear = clamp(iround(sig("switch.gear", 0.0)), 0, 5);
-    int drive_mode = clamp(iround(sig("switch.drive_mode", 1.0)), 0, 2);
+    int drive_mode = clamp(iround(sig("switch.drive_mode", 1.0)), 0, 3);
     int auto_hold = sig("switch.auto_hold", 0.0) > 0.5;
     int big_light = sig("switch.big_light", 1.0) > 0.5;
     int pos_light = sig("switch.pos_light", 1.0) > 0.5;
@@ -146,7 +149,7 @@ static void build_stream(void) {
     int ready = clamp(iround(sig("switch.ready", 2.0)), 0, 3);
     int auto_lamp = clamp(iround(sig("switch.auto_lamp", 1.0)), 0, 3);
 
-    int speed_kph = clamp(iround(sig("ctrl.speed_kph", 0.0)), 0, 299);
+    int speed_kph = clamp(iround(sig("ctrl.speed_kph", 0.0)), 0, 500);
     int power_w = iround(sig("ctrl.power_w", 0.0));
     int range_km = clamp(iround(sig("battery.range_km", 128.0)), 0, 9999);
     int bms_pct = clamp(iround(sig("battery.soc_pct", 76.0)), 0, 100);
@@ -156,6 +159,8 @@ static void build_stream(void) {
     int voltage_x10 = clamp(iround(sig("battery.voltage_v", 72.0) * 10.0), 0, 65535);
     int current_x10 = clamp(iround(sig("battery.current_a", 0.0) * 10.0), 0, 65535);
 
+    int cruise = sig("ctrl.cruise_active", 0.0) > 0.5;
+    int cruise_speed = clamp(iround(sig("ctrl.cruise_speed_kph", 0.0)), 0, 500);
     int abs_off = sig("chassis.abs_off", 0.0) > 0.5;
     int abs_fault = sig("chassis.abs_fault", 0.0) > 0.5;
     int tcs = sig("chassis.tcs_enabled", 1.0) > 0.5;
@@ -169,6 +174,8 @@ static void build_stream(void) {
     lamp[1] = abs_fault ? 1 : 0;
     lamp[3] = tcs ? 1 : 0;
     lamp[4] = (unsigned char)((ready & 3) << 6);
+    /* lamp[5] bit7:6 = LAMP_CruiseControl（官方 indicator_lamp 表） */
+    lamp[5] = (unsigned char)((cruise ? 1 : 0) << 6);
     lamp[6] = (unsigned char)((auto_lamp & 3) << 6);
     lamp[11] = (unsigned char)(((tl & 3) << 6) | ((tr & 3) << 4) |
                                ((big_light & 3) << 2) | (pos_light & 3));
@@ -178,11 +185,12 @@ static void build_stream(void) {
 
     unsigned char pop[7] = {0};
     pop[2] = (unsigned char)((bsd_status & 3) << 2);
+    pop[3] = (unsigned char)(cruise ? 1 : 0); /* SHOW_ACC_DEST_SPEED */
     pop[4] = (unsigned char)(((bsd_left & 3) << 2) | (bsd_right & 3));
     pop[5] = (unsigned char)(((fcw & 3) << 6) | ((rcw & 3) << 4));
     append_frame(PROP_PILOTLIGHT_POP, pop, sizeof pop);
 
-    int speed_x10 = clamp(speed_kph * 10, 0, 2999);
+    int speed_x10 = clamp(speed_kph * 10, 0, 5000);
     uint32_t speed_word = (uint32_t)speed_x10;
     int pwr_raw = power_w * 10 + 300000;
     unsigned char info1[20] = {0};
@@ -194,20 +202,26 @@ static void build_stream(void) {
 
     unsigned char info2[24] = {0};
     wr32(info2 + 0, 0);
-    int raw_gear = 0;
-    if (gear == 0) raw_gear = 1;
-    else if (gear == 5) raw_gear = 2;
-    else if (gear >= 1 && gear <= 4) raw_gear = 0;
-    else raw_gear = gear;
+    int raw_gear;
+    if (gear == 0) raw_gear = 1;       /* P */
+    else if (gear == 5) raw_gear = 2;  /* R */
+    else raw_gear = 3;                 /* D: official drive UI */
     info2[4] = (unsigned char)(raw_gear & 0xff);
     info2[5] = (unsigned char)(auto_hold & 0xff);
     wr32(info2 + 8, (uint32_t)range_km);
     wr32(info2 + 12, 126u);
     append_frame(PROP_VEHICLE_INFO2, info2, sizeof info2);
 
+    /* Official drive_mode enum: 0 ECO, 1 SPORT, 2 STREET, 3 ASSIST.
+       Host gearOrder: 4 ASSIST, 1 ECO, 2 STREET, 3 SPORT. */
     int dm;
-    if (gear >= 1 && gear <= 3) dm = gear - 1;
-    else dm = drive_mode;
+    switch (gear) {
+    case 1: dm = 0; break;
+    case 2: dm = 2; break;
+    case 3: dm = 1; break;
+    case 4: dm = 3; break;
+    default: dm = drive_mode; break;
+    }
     unsigned char info3[20] = {0};
     info3[0] = (unsigned char)dm;
     info3[1] = (unsigned char)dm;
@@ -236,6 +250,13 @@ static void build_stream(void) {
     wr32(trip + 20, (uint32_t)trip_min);
     append_frame(PROP_TRIP_1, trip, sizeof trip);
 
+    /* cruise_shock_level 0x21709603：payload[0..1] = 定速目标车速 (u16, km/h, 大端) */
+    unsigned char cruise_p[8] = {0};
+    unsigned cs = (unsigned)(cruise ? cruise_speed : 0);
+    cruise_p[0] = (unsigned char)((cs >> 8) & 0xff);
+    cruise_p[1] = (unsigned char)(cs & 0xff);
+    append_frame(PROP_CRUISE_SHOCK, cruise_p, sizeof cruise_p);
+
     unsigned char z8[8] = {0};
     unsigned char z10[10] = {0};
     append_frame(PROP_SET_ITEM1, z8, sizeof z8);
@@ -249,8 +270,16 @@ static void build_stream(void) {
 /* ---------------- AE5i Sim Plugin ABI ---------------- */
 
 static int cfcp_plugin_open(void **ctx_out, const char *path, int flags, mode_t mode) {
-    (void)path; (void)flags; (void)mode;
+    (void)flags; (void)mode;
     if (sim_mode() == 0) return -ENOENT;
+    if (path && strncmp(path, "@netlink:", 9) == 0) {
+        cfcp_ctx_t *nctx = (cfcp_ctx_t *)calloc(1, sizeof *nctx);
+        if (!nctx) return -ENOMEM;
+        nctx->netlink = 1;
+        *ctx_out = nctx;
+        cfcp_log("netlink RX socket open path=%s (tid=%ld)", path, (long)syscall(SYS_gettid));
+        return 0;
+    }
     int n = __sync_add_and_fetch(&g_open_count, 1);
     int compat = sim_mode() == 2;
     int poison = (n > 1 && !compat) ? 1 : 0;
@@ -277,11 +306,47 @@ static int cfcp_plugin_open(void **ctx_out, const char *path, int flags, mode_t 
 static ssize_t cfcp_plugin_read(void *vctx, void *buf, size_t count) {
     cfcp_ctx_t *ctx = (cfcp_ctx_t *)vctx;
     if (!ctx) { errno = EBADF; return -1; }
+    unsigned rc = __sync_add_and_fetch(&g_read_calls, 1);
     if (ctx->poison) { errno = EAGAIN; return -1; }
+    if (ctx->netlink) {
+        /* Blocking netlink RX: pace frames like real kernel delivery so rxMsg
+           does not spin at 100% CPU on the single-core guest. */
+        struct timespec ts = {0, 15 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+        build_stream();
+        /* Return one complete CFCP frame per read (kernel netlink datagram semantics). */
+        unsigned nframes = 0, scan = 0;
+        while (scan + 4 <= g_stream_len) {
+            unsigned fl = (unsigned)g_stream[scan] | ((unsigned)g_stream[scan + 1] << 8);
+            if (fl < FRAME_HDR || scan + fl > g_stream_len) break;
+            nframes++; scan += fl;
+        }
+        if (nframes == 0) { errno = EAGAIN; return -1; }
+        unsigned sel = g_nl_frames % nframes;
+        unsigned off = 0, idx = 0;
+        while (idx < sel) {
+            unsigned fl = (unsigned)g_stream[off] | ((unsigned)g_stream[off + 1] << 8);
+            off += fl; idx++;
+        }
+        unsigned flen = (unsigned)g_stream[off] | ((unsigned)g_stream[off + 1] << 8);
+        if (flen < FRAME_HDR || off + flen > g_stream_len) { errno = EAGAIN; return -1; }
+        size_t n = flen < count ? (size_t)flen : count;
+        if (n < flen) { errno = EMSGSIZE; return -1; }
+        memcpy(buf, g_stream + off, n);
+        g_nl_frames++;
+        g_nl_reads++;
+        if (g_nl_reads <= 3) {
+            unsigned prop = (unsigned)g_stream[off+16] | ((unsigned)g_stream[off+17]<<8) |
+                            ((unsigned)g_stream[off+18]<<16) | ((unsigned)g_stream[off+19]<<24);
+            cfcp_log("netlink read #%u -> %zu bytes prop=0x%x (frame %u/%u)", g_nl_reads, n, prop, sel + 1, nframes);
+        }
+        return (ssize_t)n;
+    }
     if (g_stream_off >= g_stream_len) {
         uint64_t now = mono_ms();
         if (g_stream_len > 0 && now - g_last_build_ms < 80) {
             errno = EAGAIN;
+            if (rc <= 5 || rc % 100 == 0) cfcp_log("read #%u count=%zu -> EAGAIN (throttle)", rc, count);
             return -1;
         }
         build_stream();
@@ -291,9 +356,10 @@ static ssize_t cfcp_plugin_read(void *vctx, void *buf, size_t count) {
     size_t n = count < avail ? count : avail;
     memcpy(buf, g_stream + g_stream_off, n);
     g_stream_off += n;
+    unsigned okc = __sync_add_and_fetch(&g_read_ok, 1);
+    if (rc <= 5 || rc % 100 == 0) cfcp_log("read #%u count=%zu -> %zu (ok=%u)", rc, count, n, okc);
     return (ssize_t)n;
 }
-
 static ssize_t cfcp_plugin_write(void *vctx, const void *buf, size_t count) {
     (void)vctx; (void)buf;
     return (ssize_t)count;
@@ -323,7 +389,11 @@ static int cfcp_plugin_ioctl(void *vctx, unsigned long request, void *arg) {
         return 0;
     }
     if (request == IOCTL_CFCP_TX) {
-        cfcp_log("ioctl primary TX(0x4512) arg=%p", arg);
+        unsigned tc = __sync_add_and_fetch(&g_tx_calls, 1);
+        const unsigned char *fp = (const unsigned char *)arg;
+        unsigned prop = fp ? (unsigned)fp[16] | ((unsigned)fp[17] << 8) | ((unsigned)fp[18] << 16) | ((unsigned)fp[19] << 24) : 0;
+        cfcp_log("ioctl primary TX(0x4512) #%u arg=%p prop=0x%x b0=%u b24=%u", tc, arg, prop,
+                 fp ? fp[0] : 0, fp ? fp[24] : 0);
         return 0;
     }
     return 0;
@@ -347,6 +417,16 @@ static const ae5i_device_ops_t g_cfcp_devices[] = {
     {
         .path = CFCP_DEV,
         .priority = 100,
+        .open = cfcp_plugin_open,
+        .read = cfcp_plugin_read,
+        .write = cfcp_plugin_write,
+        .ioctl = cfcp_plugin_ioctl,
+        .close = cfcp_plugin_close,
+    },
+    {
+        /* Official libapis CfcpControl uses AF_NETLINK/SOCK_DGRAM proto 22 for RX frames. */
+        .path = "@netlink:22",
+        .priority = 101,
         .open = cfcp_plugin_open,
         .read = cfcp_plugin_read,
         .write = cfcp_plugin_write,

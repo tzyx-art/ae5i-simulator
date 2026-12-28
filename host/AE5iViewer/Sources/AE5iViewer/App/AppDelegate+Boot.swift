@@ -10,7 +10,6 @@ extension AppDelegate {
         let external = monitorAliveAtStart && !qemu.running
         let running = qemu.running || external
         stopButton?.isEnabled = qemu.running || external
-        modePopup?.isEnabled = !running
         chooseBinButton?.isEnabled = !running && !overlayBuilding
         startButton?.isEnabled = !running && !overlayBuilding && firmwareReady
         startButton?.toolTip = startButton?.isEnabled == true ? "启动所选固件的 QEMU 模拟器" : "请先选择有效的 GEMINI 固件，并在关机状态点击"
@@ -21,9 +20,9 @@ extension AppDelegate {
             titleLabel?.stringValue = "外部 QEMU 查看模式"
             modeLabel?.stringValue = "模式：外部进程"
         } else if running {
-            modeLabel?.stringValue = "模式：\(bootMode.title)"
-        } else if !overlayBuilding {
-            modeLabel?.stringValue = "模式：\(bootMode.title)"
+            modeLabel?.stringValue = "平台：AE5i · 固件直跑 · 实时"
+        } else {
+            modeLabel?.stringValue = "平台：AE5i · Cortex-A9 单核"
         }
     }
 
@@ -31,12 +30,26 @@ extension AppDelegate {
         streaming = false; shownEver = false; busy = false; previewActive = false
         previewLastIndex = -1; splashGrabbed = false; launcherDead = false
         deadBanner?.isHidden = true
-        loadingLabel?.isHidden = false
+        loadingLabel?.isHidden = (tabControl?.selectedIndex ?? 0) != 0
         loadingLabel?.stringValue = "正在启动所选固件…\n正在等待固件用户态与首帧画面"
         imageView?.image = nil
         controlReady = false
+        vnc.stop()
+        vncReady = false
+        vncHasFrame = false
+        vncLoggedFirstFrame = false
+        latestVNCFrame = nil
+        vncRenderQueued = false
+        cruiseOn = false
+        cruiseButton?.setOn(false)
+        state["cruise"] = "0"
+        throttleReturning = false
+        brakePulsePending = false
+        brakeOffWork?.cancel()
+        brakeOffWork = nil
         telemetry.removeAll()
         vcuView?.reset()
+        batteryView?.reset()
         qemuReady = false
         control.stop()
         lastQemuProbe = Date.distantPast
@@ -63,13 +76,14 @@ extension AppDelegate {
             return
         }
         do {
-            try qemu.start(mode: bootMode, initramfs: initrd)
+            try qemu.start(initramfs: initrd)
             resetForNewBoot()
+            vnc.start()
             control.start()
             monitorAliveAtStart = false
             refreshLaunchControls()
-            statusLabel.stringValue = "QEMU 已启动：\(bootMode.title) · 固件 \(bin.lastPathComponent)"
-            vlog("started qemu mode=\(bootMode.rawValue) firmware=\(bin.lastPathComponent) initrd=\(initrd.path)")
+            statusLabel.stringValue = "QEMU 已启动：AE5i 固件直跑 · \(bin.lastPathComponent)"
+            vlog("started qemu firmware=\(bin.lastPathComponent) initrd=\(initrd.path)")
         } catch {
             statusLabel.stringValue = "启动失败：\(error.localizedDescription)"
             if ProcessInfo.processInfo.environment["AE5I_AUTOSTART"] != "1" {
@@ -80,13 +94,26 @@ extension AppDelegate {
 
     func stopClicked() {
         control.stop()
+        vnc.stop()
+        vncReady = false
+        vncHasFrame = false
+        latestVNCFrame = nil
+        vncRenderQueued = false
+        cruiseOn = false
+        cruiseButton?.setOn(false)
+        state["cruise"] = "0"
+        throttleReturning = false
+        brakePulsePending = false
+        brakeOffWork?.cancel()
+        brakeOffWork = nil
         controlReady = false
         telemetry.removeAll()
         vcuView?.reset()
+        batteryView?.reset()
         qemu.stop()
         Monitor.disconnect()
         streaming = false; busy = false
-        loadingLabel.isHidden = false
+        loadingLabel.isHidden = tabControl.selectedIndex != 0
         loadingLabel.stringValue = "已关机\n点击「开机」可重新启动"
         deadBanner.isHidden = true
         imageView.image = nil
@@ -151,7 +178,7 @@ extension AppDelegate {
                     if ProcessInfo.processInfo.environment["AE5I_AUTOSTART"] == "1" {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
                             guard let self = self, !self.qemu.running else { return }
-                            self.vlog("autostart mode=\(self.bootMode.rawValue)")
+                            self.vlog("autostart")
                             self.startClicked()
                         }
                     }
@@ -173,21 +200,17 @@ extension AppDelegate {
         }
     }
 
-    @objc func modeChanged() {
-        let idx = modePopup.indexOfSelectedItem
-        let modes = BootMode.allCases
-        if idx >= 0 && idx < modes.count {
-            bootMode = modes[idx]
-            UserDefaults.standard.set(bootMode.rawValue, forKey: "bootMode")
-            if qemu.running {
-                statusLabel.stringValue = "模式已选：\(bootMode.title)（关机后重新开机生效）"
-            } else {
-                statusLabel.stringValue = "模式：\(bootMode.title)"
-            }
-        }
-    }
-
     func saveScreenshotClicked() {
+        if let vncData = latestVNCFrame, vncHasFrame {
+            let cg = makeBGRAImage(from: vncData)
+            let rep = cg.map { NSBitmapImageRep(cgImage: $0) }
+            let png = rep?.representation(using: .png, properties: [:])
+            let df = DateFormatter(); df.dateFormat = "yyyyMMdd-HHmmss"
+            let path = NSHomeDirectory() + "/Desktop/AE5i-shot-\(df.string(from: Date())).png"
+            let ok = png.map { (try? $0.write(to: URL(fileURLWithPath: path))) != nil } ?? false
+            statusLabel.stringValue = ok ? "截屏已保存到桌面：\(URL(fileURLWithPath: path).lastPathComponent)" : "截屏写入失败"
+            return
+        }
         guard Monitor.probe() else {
             statusLabel.stringValue = "当前没有运行中的画面可截取"
             return

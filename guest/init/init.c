@@ -106,6 +106,45 @@ static int nenv = 0;
 static void addenv(const char *s) { envp[nenv++] = strdup(s); envp[nenv] = NULL; }
 
 /* WS 库只注入 Launcher 进程，避免其它原厂服务也拉起 Qt；其余进程保持原环境。 */
+
+/* 原厂 init 会 source /usr/local/sdkinfo.rc，把 SP_CONFIG_MODEL_* 导出给所有
+ * 固件进程（ConfigWord、车型/项目码、部件号等）。模拟器自带 init 之前没做这步，
+ * 导致官方固件 ConfigWord 全 0：refresh_speed 进入未配置分支，车速永远停在皮肤
+ * 占位值 78 km/h。这里按原厂行为解析并注入环境。 */
+static void load_sdkinfo_env(void) {
+    const char *paths[] = { "/usr/local/sdkinfo.rc", "/tmp/sp/usr/local/sdkinfo.rc", NULL };
+    int fd = -1;
+    for (int i = 0; paths[i]; i++) {
+        fd = open(paths[i], O_RDONLY);
+        if (fd >= 0) break;
+    }
+    if (fd < 0) { logmsg("[qinit] sdkinfo.rc not found\n"); return; }
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return;
+    buf[n] = 0;
+    char *save = NULL;
+    for (char *line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t' || *p == '\r') p++;
+        if (strncmp(p, "export ", 7) == 0) p += 7;
+        char *key = p;
+        char *val = strchr(p, ' ');
+        if (!val) val = strchr(p, '\t');
+        if (!val) continue;
+        *val++ = 0;
+        while (*val == ' ' || *val == '\t') val++;
+        char *e = val + strlen(val);
+        while (e > val && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r')) *--e = 0;
+        if (*key && *val && nenv < 120) {
+            char kv[512];
+            snprintf(kv, sizeof kv, "%s=%s", key, val);
+            addenv(kv);
+        }
+    }
+}
+
 static void build_launcher_env(void) {
     for (int i = 0; i < nenv; ++i) {
         if (strncmp(envp[i], "LD_PRELOAD=", 11) == 0) {
@@ -320,6 +359,39 @@ static void simctl_handle_line(int fd, char *line) {
         char buf[1024];
         snprintf(buf, sizeof buf, "%s\n", payload);
         simctl_write_atomic("/tmp/sp/trigger", buf);
+    } else if (strncmp(line, "CFG ", 4) == 0) {
+        /* CFG <plugin> key=value key=value ... -> {state_dir}/config/<plugin>.conf
+         * 运行时硬件插件参数（控制器限速/相电流/母线电流/工作电压、电池化学体系/电压/容量等）。
+         * 插件轮询配置文件，不需要重启固件。 */
+        char buf[2048];
+        snprintf(buf, sizeof buf, "%s", line + 4);
+        char *plugin = buf;
+        char *sp = strchr(plugin, ' ');
+        if (sp) {
+            *sp++ = 0;
+            int ok = 1;
+            for (const char *q = plugin; *q; q++) {
+                if (!((*q >= 'a' && *q <= 'z') || (*q >= '0' && *q <= '9') || *q == '_')) { ok = 0; break; }
+            }
+            if (ok && *plugin && *sp) {
+                mkdir("/tmp/sp/config", 0755);
+                char path[256], tmp[280];
+                snprintf(path, sizeof path, "/tmp/sp/config/%s.conf", plugin);
+                snprintf(tmp, sizeof tmp, "%s.tmp", path);
+                int cf = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (cf >= 0) {
+                    char *save = NULL;
+                    for (char *tok = strtok_r(sp, " \t\r\n", &save); tok; tok = strtok_r(NULL, " \t\r\n", &save)) {
+                        if (strchr(tok, '=')) {
+                            write(cf, tok, strlen(tok));
+                            write(cf, "\n", 1);
+                        }
+                    }
+                    close(cf);
+                    rename(tmp, path);
+                }
+            }
+        }
     } else if (strcmp(line, "PING") == 0) {
         simctl_send(fd, "PONG\n", 5);
     }
@@ -349,11 +421,14 @@ static void spawn_simctl(void) {
     for (;;) {
         struct pollfd pfd;
         pfd.fd = fd; pfd.events = POLLIN; pfd.revents = 0;
-        int pr = poll(&pfd, 1, 100);
+        int pr = poll(&pfd, 1, 20);
         if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
-            char buf[1024];
-            ssize_t n = read(fd, buf, sizeof buf);
-            if (n > 0) {
+            /* 串口可能一次积压多行控制命令（例如连续拖动滑块后的合并下发），
+             * 循环读到 EAGAIN 再处理遥测，避免 RX FIFO 溢出丢 CFG。 */
+            char buf[4096];
+            for (;;) {
+                ssize_t n = read(fd, buf, sizeof buf);
+                if (n <= 0) break;
                 for (ssize_t i = 0; i < n; ++i) {
                     char c = buf[i];
                     if (c == '\r') continue;
@@ -365,6 +440,7 @@ static void spawn_simctl(void) {
                         linebuf[linelen++] = c;
                     }
                 }
+                if (n < (ssize_t)sizeof(buf)) break;
             }
         }
         /* 每 ~100ms 检查 telemetry.env 快照；发生变化且距上次推送 >=400ms 才发给 Host。
@@ -829,6 +905,7 @@ int main(void) {
     int cfd = open("/dev/console", O_WRONLY);
     if (cfd >= 0) { dup2(cfd, 0); dup2(cfd, 1); dup2(cfd, 2); if (cfd > 2) close(cfd); }
     logmsg("[qinit] start\n");
+    mkdir("/tmp/sp", 0755); mkdir("/tmp/sp/config", 0755);
 
     setup_binderfs();
     int chfd = open("/dev/chunkmem", O_RDWR | O_CREAT, 0666);
@@ -853,6 +930,7 @@ int main(void) {
             addenv(base_env[i]);
         }
     }
+    load_sdkinfo_env();
     build_launcher_env();
 
     logmsg("[qinit] devices check\n");

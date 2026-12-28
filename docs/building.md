@@ -37,7 +37,7 @@ swift build --package-path host/AE5iViewer -c release
 AE5I_SIM_VM_DIR=/path/to/AE5I_QEMU_Mac \
 AE5I_SIM_QEMU_LAUNCHER=$PWD/build/tools/QEMULauncher \
 AE5I_FIRMWARE_BIN=/path/to/firmware.BIN \
-AE5I_AUTOSTART=1 AE5I_BOOT_MODE=2 \
+AE5I_AUTOSTART=1 \
 host/AE5iViewer/.build/debug/AE5iViewer
 ```
 
@@ -75,8 +75,8 @@ export UNSQUASHFS=/opt/homebrew/bin/unsquashfs
 | `AE5I_SIM_TOOLS_DIR` | 覆盖 unsquashfs 目录 |
 | `AE5I_FIRMWARE_BIN` | 启动时自动准备并加载固件 |
 | `AE5I_AUTOSTART=1` | 固件准备完成后自动开机 |
-| `AE5I_BOOT_MODE=1\|2` | 1=真实固件（原样，含缺陷）；2=假数据（模拟底层硬件数据） |
 | `AE5I_SELFTEST=1` | 自动测试：解 P → 油门 60% → 截图 → 按键 → 触发器 → 长按降档倒车 R → 松手恢复 |
+| `AE5I_UITEST=1` | 合成 NSEvent 驱动真实按钮/滑块：解 P、油门回零、定速巡航、刹车即时触发/失焦取消、VNC 刷新延迟 |
 | `AE5I_START_TAB=vcu` | 启动后直接切到「控制器 · VCU」页 |
 
 ## 6. 自测与验收
@@ -86,13 +86,14 @@ rm -f /tmp/selftest_*.png
 AE5I_SIM_VM_DIR=/path/to/AE5I_QEMU_Mac \
 AE5I_SIM_QEMU_LAUNCHER=$PWD/build/tools/QEMULauncher \
 AE5I_FIRMWARE_BIN=/path/to/WS.2.81_qt_ui_assets.BIN \
-AE5I_AUTOSTART=1 AE5I_SELFTEST=1 AE5I_BOOT_MODE=2 \
+AE5I_AUTOSTART=1 AE5I_SELFTEST=1 \
 host/AE5iViewer/.build/debug/AE5iViewer > /tmp/selftest.log 2>&1 &
 sleep 45
 ```
 
 日志应包含：
-- `started qemu mode=2 ...`
+- `started qemu firmware=...`
+- `vnc frame stream connected (RFB raw updates)`
 - `sim control connected (serial ttyAMA2)`
 - `boot preview start frames=19` → `first_frame -> live streaming`
 - `selftest ready controlReady=true streaming=true`
@@ -107,8 +108,8 @@ sleep 45
 ```
 -M vexpress-a9 -cpu cortex-a9 -smp 1 -m 512M
 -kernel zImage -dtb vexpress-v2p-ca9.dtb -initrd <合成 initramfs>
--append "console=ttyAMA0,115200 root=/dev/ram rdinit=/init ... qwait_scale=0 quiet loglevel=0 qzui=0 qearly=0 qcfcpsim=<1|2>"
--icount shift=0,align=off,sleep=off -display none
+-append "console=ttyAMA0,115200 root=/dev/ram rdinit=/init ... qwait_scale=0 quiet loglevel=0 qzui=0 qearly=0 qcfcpsim=1"
+-display none -vnc unix:/tmp/ae5i-view-vnc.sock
 -monitor unix:/tmp/ae5i-mon.sock  -monitor unix:/tmp/ae5i-view.sock
 -serial file:/tmp/ae5i-console.log       # ttyAMA0 内核/控制台日志
 -serial unix:/tmp/ae5i-ser1.sock         # ttyAMA1 调试 shell

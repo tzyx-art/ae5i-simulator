@@ -32,7 +32,7 @@ echo "[1/6] 编译 guest 插件运行时（init + libae5i_sim_core + 插件 + tr
 "$ROOT/scripts/build_guest.sh"
 
 echo "[2/6] 编译 Swift Host（SwiftPM release）"
-swift build --package-path "$ROOT/host/AE5iViewer" -c release >/dev/null
+swift build --disable-sandbox --package-path "$ROOT/host/AE5iViewer" -c release >/dev/null
 HOST_BIN="$ROOT/host/AE5iViewer/.build/release/AE5iViewer"
 
 echo "[3/6] 准备平台运行文件（fakeprop / ipcshim / 默认插件配置 / __properties__；无 SSH）"

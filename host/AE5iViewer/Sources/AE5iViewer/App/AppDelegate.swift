@@ -5,15 +5,20 @@ import Darwin
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var window: KeyWindow!
     var imageView: NSImageView!
+    var screenBackdrop: ScreenBackdropView!
     var vcuView: VcuDashboardView!
+    var batteryView: BatteryDashboardView!
     var loadingLabel: NSTextField!
     var statusLabel: NSTextField!
     var connLabel: NSTextField!
-    var consoleLabel: NSTextField!
+    var consoleScrollView: ConsoleScrollView!
+    var consoleTextView: ConsoleTextView!
+    var lastConsoleText = ""
     var deadBanner: NSTextField!
     var titleLabel: NSTextField!
     var modeLabel: NSTextField!
-    var tabControl: NSSegmentedControl!
+    var tabControl: GlassTabBar!
+    var trafficLights: TrafficLightsView?
     var sidebarScroll: NSScrollView!
 
     var startButton: ClosureButton!
@@ -21,10 +26,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var shotButton: ClosureButton!
     var chooseBinButton: ClosureButton!
     var firmwareLabel: NSTextField!
-    var modePopup: NSPopUpButton!
 
     var throttleLabel: NSTextField!
-    var throttleSlider: NSSlider!
+    var throttleValueLabel: NSTextField!
+    var throttleSlider: GlassSlider!
     var throttleReadout: NSTextField!
     var leftBrakeButton: PadButton!
     var rightBrakeButton: PadButton!
@@ -32,10 +37,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var gearHintLabel: NSTextField!
     var gearUpButton: PadButton!
     var gearDownButton: PadButton!
+    var startVehicleButton: PadButton!
+    var cruiseButton: PadButton!
     var lampButtons: [String: PadButton] = [:]
 
     var timer: Timer?
     var busy = false
+    var vncLoggedFirstFrame = false
+    var vncFrameSeq = 0
+    var lastVNCFrameAt = Date.distantPast
     let startTime = Date()
     var shownEver = false
     var lastKick = Date.distantPast
@@ -48,7 +58,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var lastConsoleCheck = Date.distantPast
     var launcherDead = false
     var qemuReady = false
-    var bootMode: BootMode = .realFirmware
     var selectedBIN: URL?
     var overlayInitrd: URL?
     var overlayBuilding = false
@@ -60,13 +69,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var lastQemuProbe = Date.distantPast
     var lastFrameReadAt = Date.distantPast
 
+    // VNC 增量帧通道（性能关键路径）：QEMU 显示刷新 → RFB Raw 脏矩形 → 本地 BGRA 帧缓冲。
+    var vnc = VNCFrameClient(socketPath: SOCK_VNC)
+    var vncReady = false
+    var vncHasFrame = false
+    var latestVNCFrame: Data?
+    var vncRenderQueued = false
+
     var qemu = QEMUController()
+    // 本地调试 HTTP 服务 + Host 日志环形缓冲（AI 可通过 127.0.0.1:19353 拉取日志/状态/截图）
+    let debugServer = DebugHTTPServer()
+    let hostLogLock = NSLock()
+    var hostLogLines: [String] = []
 
     // 串口控制通道（ttyAMA2 ↔ /tmp/ae5i-ser2.sock）：按键/车辆输入/触发器/遥测，不再注入 SSH。
     var control = SimControlClient()
     var controlReady = false
     var telemetry: [String: String] = [:]
     var triggerSeq: UInt32 = 0
+    // 控制器/电池插件运行时参数（Host 为唯一编辑入口，连接/重连时整体下发到 guest 插件）。
+    var controllerConfig: [String: Double] = VcuDashboardView.defaults
+    var batteryConfig: [String: Double] = BatteryDashboardView.defaults
+    var configSendWork: [String: DispatchWorkItem] = [:]
+    var configSendGen: [String: Int] = [:]
 
     // 档位模型：原车右手档位 +/-，排序 A → 经济 → 街道 → 运动；倒车 R 为临时态。
     let gearOrder = [4, 1, 2, 3]
@@ -85,23 +110,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         "throttle": "0", "brake": "0", "gear": "0", "drive_mode": "1",
         "auto_hold": "0", "big_light": "1", "pos_light": "1",
         "high_beam": "0", "turn_left": "0", "turn_right": "0", "hazard": "0",
-        "ready": "2", "auto_lamp": "1",
+        "ready": "2", "auto_lamp": "1", "cruise": "0",
     ]
+    // 定速巡航：物理开关 → switches/controller 插件 → CFCP cruise_shock_level + CruiseControl 灯。
+    var cruiseOn = false
+    var cruiseGear = 0
+    // 油门转把松手后自动回零（真实转把回位弹簧）；巡航由控制器插件保持目标车速。
+    var throttleReturning = false
+    var lastThrottleTick = Date()
+    // 刹车点按最短脉冲，避免 <50ms 的 down/up 被 guest 50ms 轮询漏掉。
+    var brakePulsePending = false
+    var brakeDownAt = Date.distantPast
+    var brakeOffWork: DispatchWorkItem?
+
     var statePushPending = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         signal(SIGPIPE, SIG_IGN)
+        resetHostLog()
         NSApp.setActivationPolicy(.regular)
         buildUI()
-        if ProcessInfo.processInfo.environment["AE5I_START_TAB"] == "vcu" {
-            tabControl.selectedSegment = 1
+        if let tab = ProcessInfo.processInfo.environment["AE5I_START_TAB"] {
+            let idx = (tab == "vcu" || tab == "controller") ? 1 : (tab == "battery" ? 2 : 0)
+            tabControl.selectedIndex = idx
             tabChanged()
         }
         control.onConnected = { [weak self] in
             guard let self = self else { return }
             self.controlReady = true
             self.connLabel.stringValue = "控制通道：已连接（串口 · 按键 / 车辆输入 / 遥测）"
-            self.connLabel.textColor = rgb(74, 222, 128)
+            self.connLabel.textColor = GlassColor.green
+            self.pushAllConfig()
             self.pushStateNow()
             self.vlog("sim control connected (serial ttyAMA2)")
         }
@@ -109,26 +148,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self = self else { return }
             self.controlReady = false
             self.connLabel.stringValue = "控制通道：已断开，等待重连…"
-            self.connLabel.textColor = rgb(245, 184, 88)
+            self.connLabel.textColor = GlassColor.amber
             self.vlog("sim control disconnected")
         }
         control.onTelemetry = { [weak self] dict in
             guard let self = self else { return }
             self.telemetry = dict
             self.vcuView.update(dict)
+            self.batteryView?.update(dict)
         }
         loadPreviewImages()
         monitorAliveAtStart = Monitor.probe()
         initialLog = readBootLog()
         if monitorAliveAtStart && initialLog.contains("first_frame") { streaming = true }
-        if let saved = UserDefaults.standard.object(forKey: "bootMode") as? Int, let m = BootMode(rawValue: saved) {
-            bootMode = m
+        vnc.onConnected = { [weak self] in
+            guard let self = self else { return }
+            self.vncReady = true
+            self.vlog("vnc frame stream connected (RFB raw updates)")
         }
-        if let raw = ProcessInfo.processInfo.environment["AE5I_BOOT_MODE"], let v = Int(raw), let m = BootMode(rawValue: v) {
-            bootMode = m
+        vnc.onDisconnected = { [weak self] in
+            guard let self = self else { return }
+            self.vncReady = false
+            self.vncHasFrame = false
+            self.latestVNCFrame = nil
         }
-        if let idx = BootMode.allCases.firstIndex(of: bootMode) {
-            modePopup.selectItem(at: idx)
+        vnc.onFrame = { [weak self] data in
+            self?.receiveVNCFrame(data)
         }
         refreshLaunchControls()
         timer = Timer.scheduledTimer(withTimeInterval: 0.033, repeats: true) { [weak self] _ in self?.tick() }
@@ -142,15 +187,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if ProcessInfo.processInfo.environment["AE5I_SELFTEST"] == "1" {
             runSelfTest()
         }
+        if ProcessInfo.processInfo.environment["AE5I_UITEST"] == "1" {
+            runUITest()
+        }
+        startDebugServer()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        debugServer.stop()
         control.stop()
+        vnc.stop()
         qemu.stop()
     }
 
     func vlog(_ s: String) {
-        print("[viewer] \(String(format: "%.3f", Date().timeIntervalSince1970)) \(s)")
+        let line = "[viewer] \(String(format: "%.3f", Date().timeIntervalSince1970)) \(s)"
+        print(line)
         fflush(stdout)
+        appendHostLog(line)
     }
 }

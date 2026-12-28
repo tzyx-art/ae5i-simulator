@@ -6,7 +6,9 @@ import Darwin
 
 let MON = "/tmp/ae5i-mon.sock"
 let SOCK_VIEW = "/tmp/ae5i-view.sock"
+let SOCK_VNC = "/tmp/ae5i-view-vnc.sock"
 let CONSOLE_LOG = "/tmp/ae5i-console.log"
+let HOST_LOG_PATH = "/tmp/ae5i-host.log"
 let SHOT = "/tmp/ae5i_shot.ppm"
 let W = 1024
 let H = 600
@@ -31,6 +33,8 @@ let KEY_MODE_P = 0x1100230
 let KEY_PWR = 0x1100231
 let KEY_OTA = 0x1100232
 let KEY_LIGHT = 0x1100233
+// 注意：0x1100234 在官方固件 ComListView 里被用作 OEM 列表导航键（按下会弹出列表），
+// 不是车把“定速巡航”物理开关。定速巡航现在直接走 MCU 开关/控制器插件（switch.cruise）。
 let KEY_CRUISE = 0x1100234
 let KEY_CUSTOM = 0x1100236
 let KEY_TURN_L = 0x1100238

@@ -21,6 +21,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -187,6 +188,9 @@ static ssize_t (*real_read_fn)(int, void *, size_t);
 static ssize_t (*real_write_fn)(int, const void *, size_t);
 static int (*real_ioctl_fn)(int, unsigned long, ...);
 static int (*real_close_fn)(int);
+static int (*real_socket_fn)(int, int, int);
+static int (*real_bind_fn)(int, const struct sockaddr *, socklen_t);
+static int (*real_setsockopt_fn)(int, int, int, const void *, socklen_t);
 
 static const char *host_getenv(const char *name) {
     return getenv(name);
@@ -255,6 +259,9 @@ static void resolve_real_symbols(void) {
     if (!real_write_fn) real_write_fn = (ssize_t (*)(int, const void *, size_t))dlsym(RTLD_NEXT, "write");
     if (!real_ioctl_fn) real_ioctl_fn = (int (*)(int, unsigned long, ...))dlsym(RTLD_NEXT, "ioctl");
     if (!real_close_fn) real_close_fn = (int (*)(int))dlsym(RTLD_NEXT, "close");
+    if (!real_socket_fn) real_socket_fn = (int (*)(int, int, int))dlsym(RTLD_NEXT, "socket");
+    if (!real_bind_fn) real_bind_fn = (int (*)(int, const struct sockaddr *, socklen_t))dlsym(RTLD_NEXT, "bind");
+    if (!real_setsockopt_fn) real_setsockopt_fn = (int (*)(int, int, int, const void *, socklen_t))dlsym(RTLD_NEXT, "setsockopt");
 }
 
 static int path_matches(const char *pattern, const char *path) {
@@ -626,6 +633,50 @@ int ioctl(int fd, unsigned long request, ...) {
     }
     resolve_real_symbols();
     return real_ioctl_fn(fd, request, arg);
+}
+
+/* Official AE5i CFCP stack receives frames via AF_NETLINK protocol 22.
+ * The stock QEMU kernel has no such kernel driver, so map that socket to the
+ * CFCP plugin RX channel. */
+int socket(int domain, int type, int protocol) {
+    resolve_real_symbols();
+    if (domain == AF_NETLINK && protocol == 22 && !is_real_open_needed() && g_initialized) {
+        char vp[32];
+        snprintf(vp, sizeof vp, "@netlink:%d", protocol);
+        int fd = dispatch_open(vp, SOCK_DGRAM, 0, AT_FDCWD, 0);
+        if (fd >= 0) core_log("netlink", "socket(AF_NETLINK,type=%d,proto=%d) -> virtual fd=%d", type, protocol, fd);
+        return fd;
+    }
+    if (!real_socket_fn) errno = ENOSYS;
+    return real_socket_fn ? real_socket_fn(domain, type, protocol) : -1;
+}
+
+int bind(int fd, const struct sockaddr *addr, socklen_t len) {
+    if (tracked_fd_index(fd) >= 0 && !is_real_open_needed()) return 0;
+    resolve_real_symbols();
+    return real_bind_fn ? real_bind_fn(fd, addr, len) : -1;
+}
+
+int setsockopt(int fd, int level, int optname, const void *optval, socklen_t optlen) {
+    if (tracked_fd_index(fd) >= 0 && !is_real_open_needed()) return 0;
+    resolve_real_symbols();
+    return real_setsockopt_fn ? real_setsockopt_fn(fd, level, optname, optval, optlen) : 0;
+}
+
+ssize_t recv(int fd, void *buf, size_t len, int flags) {
+    (void)flags;
+    int idx = tracked_fd_index(fd);
+    if (idx >= 0 && !is_real_open_needed()) {
+        const ae5i_device_ops_t *ops = g_fds[idx].ops;
+        if (ops && ops->read) return ops->read(g_fds[idx].ctx, buf, len);
+    }
+    resolve_real_symbols();
+    return real_read_fn ? real_read_fn(fd, buf, len) : -1;
+}
+
+ssize_t recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *src, socklen_t *slen) {
+    (void)flags; (void)src; (void)slen;
+    return recv(fd, buf, len, 0);
 }
 
 int close(int fd) {
