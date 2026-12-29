@@ -4,6 +4,16 @@
 
 > ⚠️ 仅用于研究与开发：不是实车验证。仓库不内置任何固件、内核、initramfs、QEMU framework 或私有工具；使用者需自行提供自己拥有合法使用权的固件 BIN 与运行环境。
 
+## 截图
+
+<p align="center">
+  <img src="docs/screenshots/dashboard.png" width="100%" alt="AE5i 模拟器仪表页：固件 1024×600 实时画面、左右手按键面板与运行日志" />
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/controller.png" width="100%" alt="AE5i 模拟器控制器页：限速/转速/电流/电压参数与实时遥测" />
+</p>
+
 ## 特性
 
 - **独立 macOS APP / DMG（纯模拟器）**：不内置固件。启动后先点击「选择固件…」载入自己的 GEMINI 固件 BIN，校验通过后才能点击「开机」。开机按钮在不可用时真正禁用，不会出现“灰显但能点”。图标为高亮冰蓝玻璃质感的 2D 踏板车（`scripts/bake_icon.swift` 可重新烘焙）。
