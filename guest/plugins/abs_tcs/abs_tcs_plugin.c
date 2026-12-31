@@ -23,7 +23,8 @@ static void *abs_tcs_thread(void *unused) {
         int abs_fault = g_abs_fault_cfg ? 1 : 0;
         int abs_active = (!abs_off && !abs_fault && brake > 85.0 && speed > 8.0) ? 1 : 0;
         int tcs_off = g_tcs_off_cfg ? 1 : 0;
-        int tcs_enabled = (g_tcs_enabled_cfg && !tcs_off) ? 1 : 0;
+        int tcs_cmd = g_host->signal_get("cfcp.tcs_cmd", 1.0) > 0.5 ? 1 : 0;
+        int tcs_enabled = (g_tcs_enabled_cfg && !tcs_off && tcs_cmd) ? 1 : 0;
         int tcs_active = (tcs_enabled && throttle > 85.0 && speed < 20.0) ? 1 : 0;
         g_host->signal_set("chassis.abs_off", (double)abs_off);
         g_host->signal_set("chassis.abs_fault", (double)abs_fault);

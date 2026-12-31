@@ -24,5 +24,6 @@ else
   make -C "$ROOT/guest" BUILD="$BUILD_DIR" guest example
 fi
 chmod 755 "$BUILD_DIR/rootfs/init" "$BUILD_DIR/rootfs/usr/local/lib/libae5i_sim_core.so" \
+          "$BUILD_DIR/rootfs/usr/local/lib/libae5i_sim_ota_hook.so" \
           "$BUILD_DIR/rootfs/usr/local/lib/ae5i-sim/plugins/"*.so
 echo "[guest] 输出: $BUILD_DIR/rootfs"

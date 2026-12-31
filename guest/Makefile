@@ -24,6 +24,7 @@ SYS_LIBS := $(SYSROOT)/libdl.so.2 $(SYSROOT)/libpthread.so.0 $(SYSROOT)/libgcc_s
             $(SYSROOT)/libm.so.6 $(SYSROOT)/libc.so.6 $(SYSROOT)/ld-linux-armhf.so.3
 
 CORE_SO := $(OUT)/usr/local/lib/libae5i_sim_core.so
+OTA_HOOK_SO := $(OUT)/usr/local/lib/libae5i_sim_ota_hook.so
 PLUGIN_DIR := $(OUT)/usr/local/lib/ae5i-sim/plugins
 INIT_BIN := $(OUT)/init
 
@@ -36,7 +37,7 @@ MANIFESTS := $(wildcard plugins/*/manifest.json)
 
 all: guest
 
-guest: $(INIT_BIN) $(CORE_SO) $(PLUGIN_SOS) manifests
+guest: $(INIT_BIN) $(CORE_SO) $(OTA_HOOK_SO) $(PLUGIN_SOS) manifests
 
 $(BUILD):
 	mkdir -p $(BUILD)/obj
@@ -56,6 +57,10 @@ manifests: $(MANIFESTS) | $(OUT)/triggers
 
 $(CORE_SO): $(BUILD)/obj/ae5i_sim_core.o | $(OUT)/usr/local/lib
 	$(LD) -shared -z defs -s -soname libae5i_sim_core.so -o $@ \
+	  $(CRTBEGIN) $< $(CRTEND) $(SYS_LIBS)
+
+$(OTA_HOOK_SO): $(BUILD)/obj/ota_hook.o | $(OUT)/usr/local/lib
+	$(LD) -shared -z defs -s -soname libae5i_sim_ota_hook.so -o $@ \
 	  $(CRTBEGIN) $< $(CRTEND) $(SYS_LIBS)
 
 $(PLUGIN_DIR)/libae5i_sim_%.so: $(BUILD)/obj/%_plugin.o | $(PLUGIN_DIR)

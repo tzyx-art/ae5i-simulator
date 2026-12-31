@@ -18,6 +18,96 @@ extension AppDelegate {
     func injectKeyDown(_ key: Int) { injectKey(key, mode: 1) }
     func injectKeyUp(_ key: Int) { injectKey(key, mode: 2) }
 
+    /// 实车 GD32 独立采样返回键：短按仅发 QKey BACK；长按 >= 1s 并保持住则挂入倒车 R 档，松手恢复。
+    func backKeyPress() {
+        backKeyHeld = true
+        injectKeyDown(KEY_BACK)
+        guard gearBeforeReverse == nil else { return }
+        backLongWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.backKeyHeld, self.gearBeforeReverse == nil else { return }
+            self.gearBeforeReverse = self.gearState
+            self.gearState = 5
+            self.refreshGearUI()
+            self.pushStateNow()
+            self.statusLabel.stringValue = "长按返回：进入倒车 R（松手恢复原档位）"
+        }
+        backLongWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
+    }
+
+    func backKeyRelease() {
+        backKeyHeld = false
+        backLongWork?.cancel()
+        backLongWork = nil
+        injectKeyUp(KEY_BACK)
+        if let prev = gearBeforeReverse {
+            gearBeforeReverse = nil
+            gearState = prev
+            refreshGearUI()
+            pushStateNow()
+            statusLabel.stringValue = "松开返回：恢复 \(gearDisplayName(gearState))"
+        }
+    }
+
+    func toggleTpms() {
+        let cur = (state["tpms_on"] ?? "1") == "1"
+        state["tpms_on"] = cur ? "0" : "1"
+        refreshTpmsUI()
+        pushStateNow()
+        statusLabel.stringValue = cur ? "胎压传感器（TPMS）：已关闭" : "胎压传感器（TPMS）：已开启"
+    }
+
+    func tpmsSlidersChanged() {
+        let fk = Int(round(tpmsFrontPressureSlider?.doubleValue ?? 220))
+        let rk = Int(round(tpmsRearPressureSlider?.doubleValue ?? 230))
+        let ft = Int(round(tpmsFrontTempSlider?.doubleValue ?? 32))
+        let rt = Int(round(tpmsRearTempSlider?.doubleValue ?? 34))
+        state["tpms_front_kpa"] = "\(fk)"
+        state["tpms_rear_kpa"] = "\(rk)"
+        state["tpms_front_c"] = "\(ft)"
+        state["tpms_rear_c"] = "\(rt)"
+        refreshTpmsUI()
+        scheduleStatePush()
+    }
+
+    func refreshTpmsUI() {
+        let on = (state["tpms_on"] ?? "1") == "1"
+        let fk = Int(round(tpmsFrontPressureSlider?.doubleValue ?? Double(state["tpms_front_kpa"] ?? "220") ?? 220))
+        let rk = Int(round(tpmsRearPressureSlider?.doubleValue ?? Double(state["tpms_rear_kpa"] ?? "230") ?? 230))
+        let ft = Int(round(tpmsFrontTempSlider?.doubleValue ?? Double(state["tpms_front_c"] ?? "32") ?? 32))
+        let rt = Int(round(tpmsRearTempSlider?.doubleValue ?? Double(state["tpms_rear_c"] ?? "34") ?? 34))
+        tpmsToggleButton?.setOn(on)
+        tpmsFrontReadout?.stringValue = String(format: "%.1f bar (%d kPa) · %d °C", Double(fk) / 100.0, fk, ft)
+        tpmsRearReadout?.stringValue = String(format: "%.1f bar (%d kPa) · %d °C", Double(rk) / 100.0, rk, rt)
+    }
+
+    func toggleCharging() {
+        let on = (state["charging"] ?? "0") != "1"
+        state["charging"] = on ? "1" : "0"
+        chargingButton?.setOn(on)
+        pushStateNow()
+        statusLabel.stringValue = on ? "充电状态：充电中（驻车 P 档显示充电动画）" : "充电状态：已断开"
+    }
+
+    func toggleFault(_ key: String, label: String) {
+        let on = (state[key] ?? "0") != "1"
+        state[key] = on ? "1" : "0"
+        faultButtons[key]?.setOn(on)
+        pushStateNow()
+        statusLabel.stringValue = "故障注入：\(label) → \(on ? "触发" : "清除")"
+    }
+
+    func clearFaults() {
+        for k in ["fault_mcu_uv", "fault_throttle", "fault_bms_ot",
+                  "fault_sidestand", "fault_seat", "fault_tcs"] {
+            state[k] = "0"
+            faultButtons[k]?.setOn(false)
+        }
+        pushStateNow()
+        statusLabel.stringValue = "故障注入：已全部清除"
+    }
+
     @objc func customKeyClicked() {
         injectKey(KEY_CUSTOM, mode: 0, hold: 40)
         statusLabel.stringValue = String(format: "自定义按键 QKey 0x%x", KEY_CUSTOM)
@@ -61,6 +151,7 @@ extension AppDelegate {
         let name = gearDisplayName(gearState)
         let suffix = rev ? "（松手恢复 \(gearDisplayName(base))）" : (gearState == 0 ? "（按「启动」解除 P 档）" : "")
         gearStatusLabel.stringValue = "\(name)\(suffix)"
+        startVehicleButton?.setOn(gearState != 0)
         let dm = gearDriveMode(gearState)
         state["gear"] = "\(gearState)"
         state["drive_mode"] = "\(dm)"
@@ -96,7 +187,15 @@ extension AppDelegate {
             pushStateNow()
             statusLabel.stringValue = "启动：解除 P 档 → \(gearDisplayName(gearState))"
         } else {
-            statusLabel.stringValue = "已启动，当前 \(gearDisplayName(gearState))"
+            // 真车启动/P 档键支持双向切换：行驶档再按直接挂回 P 档（切断油门并解除巡航）
+            if cruiseOn { setCruise(false, push: false, reason: "挂回 P 档") }
+            gearState = 0
+            throttleSlider.doubleValue = 0
+            throttleReturning = false
+            state["throttle"] = "0"
+            refreshGearUI()
+            pushStateNow()
+            statusLabel.stringValue = "已挂回 P 驻车档"
         }
     }
 
@@ -196,13 +295,21 @@ extension AppDelegate {
     }
 
     /// 拖住油门 = 拧着转把不动；松手后由 tick 驱动缓慢回零（真实回位弹簧）。
+    /// 定速巡航开启时保持当前油门进度条和开度，不回零。
     func throttleEditingChanged(_ editing: Bool) {
         if editing {
             throttleReturning = false
             lastThrottleTick = Date()
         } else {
             lastThrottleTick = Date()
-            if gearState != 0 && throttleSlider.doubleValue > 0.5 {
+            if cruiseOn {
+                throttleReturning = false
+                let v = Int(round(throttleSlider.doubleValue))
+                state["throttle"] = "\(v)"
+                refreshThrottleReadout()
+                pushStateNow()
+                statusLabel.stringValue = "定速巡航保持油门 \(v)%（再次点击或捏刹车解除）"
+            } else if gearState != 0 && throttleSlider.doubleValue > 0.5 {
                 throttleReturning = true
                 statusLabel.stringValue = "松开油门转把：回位中…（可随时再拧住）"
             } else {
@@ -211,21 +318,35 @@ extension AppDelegate {
         }
     }
 
-    // MARK: - 定速巡航（物理开关 → MCU/控制器插件，不注入 OEM 列表键）
+    // MARK: - 定速巡航（物理开关 → 保持油门进度条与开度；再次点击或捏刹车解除）
 
     func setCruise(_ on: Bool, push: Bool = true, reason: String? = nil) {
         let changed = (cruiseOn != on)
         cruiseOn = on
         state["cruise"] = on ? "1" : "0"
         cruiseButton?.setOn(on)
-        if on { cruiseGear = gearState } else { cruiseGear = 0 }
+        if on {
+            cruiseGear = gearState
+            throttleReturning = false
+            let v = Int(round(throttleSlider.doubleValue))
+            state["throttle"] = "\(v)"
+            refreshThrottleReadout()
+        } else {
+            cruiseGear = 0
+            // 解除巡航后若滑块仍停在 >0% 且用户未拖住，平滑回零
+            if gearState != 0 && throttleSlider.doubleValue > 0.5 && !(throttleSlider?.isDragging ?? false) {
+                lastThrottleTick = Date()
+                throttleReturning = true
+            }
+        }
         if push && changed { pushStateNow() }
         if !changed { return }
         if on {
+            let v = Int(round(throttleSlider.doubleValue))
             let speed = Int(round(Double(telemetry["ctrl.speed_kph"] ?? "0") ?? 0))
-            statusLabel.stringValue = "定速巡航开启：目标 \(max(10, speed)) km/h（控制器插件保持，油门可回零）"
+            statusLabel.stringValue = "定速巡航开启：保持油门 \(v)%（约 \(max(10, speed)) km/h，再按或捏刹车解除）"
         } else {
-            statusLabel.stringValue = "定速巡航关闭\(reason.map { "（\($0)）" } ?? "")"
+            statusLabel.stringValue = "定速巡航解除\(reason.map { "（\($0)）" } ?? "")"
         }
     }
 
@@ -248,6 +369,37 @@ extension AppDelegate {
             return
         }
         setCruise(true)
+    }
+
+    // MARK: - 雷达 BSD 触发（左/右 · 远=黄常亮=1 / 近=红闪烁=2）
+
+    func refreshRadarButtons() {
+        let l = Int(state["bsd_left"] ?? "0") ?? 0
+        let r = Int(state["bsd_right"] ?? "0") ?? 0
+        radarButtons["left_far"]?.setOn(l == 1)
+        radarButtons["left_near"]?.setOn(l == 2)
+        radarButtons["right_far"]?.setOn(r == 1)
+        radarButtons["right_near"]?.setOn(r == 2)
+    }
+
+    func setRadar(side: String, level: Int, label: String) {
+        let key = side == "left" ? "bsd_left" : "bsd_right"
+        let cur = Int(state[key] ?? "0") ?? 0
+        let next = (cur == level) ? 0 : level
+        state[key] = "\(next)"
+        state["bsd_status"] = "1"
+        refreshRadarButtons()
+        pushStateNow()
+        statusLabel.stringValue = next == 0 ? "雷达：\(label) 已关闭" : "雷达：\(label) 已触发"
+    }
+
+    func clearRadar() {
+        state["bsd_left"] = "0"
+        state["bsd_right"] = "0"
+        state["bsd_status"] = "1"
+        refreshRadarButtons()
+        pushStateNow()
+        statusLabel.stringValue = "雷达：已关闭全部盲区告警"
     }
 
     // MARK: - 左右刹车
@@ -339,7 +491,11 @@ extension AppDelegate {
 
     func pushStateNow() {
         let order = ["throttle", "brake", "gear", "drive_mode", "auto_hold", "big_light", "pos_light",
-                     "high_beam", "turn_left", "turn_right", "hazard", "ready", "auto_lamp", "cruise"]
+                     "high_beam", "turn_left", "turn_right", "hazard", "ready", "auto_lamp", "cruise",
+                     "charging", "bsd_left", "bsd_right", "bsd_status", "fcw", "rcw", "low_temp_warn", "abs_fault",
+                     "tpms_on", "tpms_front_kpa", "tpms_rear_kpa", "tpms_front_c", "tpms_rear_c",
+                     "fault_mcu_uv", "fault_throttle", "fault_bms_ot",
+                     "fault_sidestand", "fault_seat", "fault_tcs"]
         let line = "CTRL " + order.compactMap { k in state[k].map { "\(k)=\($0)" } }.joined(separator: " ")
         _ = control.send(line)
     }

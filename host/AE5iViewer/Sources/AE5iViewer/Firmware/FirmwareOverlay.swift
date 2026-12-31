@@ -318,6 +318,10 @@ final class FirmwareOverlayBuilder {
         // 6. 模拟器插件运行时（核心库与插件覆盖进 spsdk 的 usr/local/lib）
         addExistingPath(runtimeInit, guestPath: "init", manifest: &manifest)
         addFileOverride(runtimeCore, guestPath: "tmp/sp/usr/local/lib/libae5i_sim_core.so", manifest: &manifest)
+        let runtimeOtaHook = runtimeDir.appendingPathComponent("usr/local/lib/libae5i_sim_ota_hook.so")
+        if fm.fileExists(atPath: runtimeOtaHook.path) {
+            addFileOverride(runtimeOtaHook, guestPath: "tmp/sp/usr/local/lib/libae5i_sim_ota_hook.so", manifest: &manifest)
+        }
         if let pluginFiles = try? fm.contentsOfDirectory(at: runtimePlugins, includingPropertiesForKeys: nil) {
             for p in pluginFiles where p.pathExtension == "so" {
                 addFileOverride(p, guestPath: "tmp/sp/usr/local/lib/ae5i-sim/plugins/" + p.lastPathComponent, manifest: &manifest)

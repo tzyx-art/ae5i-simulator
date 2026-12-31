@@ -1,0 +1,170 @@
+/*
+ * ota_hook.c — 非 Launcher 进程（zlink-flash-trigger、cfmoto_P2p_server、setprop 等）的
+ * 轻量级 LD_PRELOAD 挂钩，用于完全仿真模式捕捉真实 OTA 刷写触发。
+ *
+ * 行为：
+ *  1) 拦截 open/open64/openat 打开 "/dev/cfmoto_cfcp"，返回 /dev/null fd 并记录。
+ *  2) 拦截 ioctl(fd, 0x4544, frame)：校验帧头 FE 5A AA A5、帧尾 A5 55 5A 与
+ *     校验和 ~sum(frame[4..15])，校验通过后原子写入 /tmp/sp/ota.trigger 通知 Host 虚拟 Bootloader。
+ *  3) 拦截 __system_property_set("persist.sys.upgrade", "yes")：若存在
+ *     /media/flash/userdata/GEMINI_PACK.BIN，则同样写入 /tmp/sp/ota.trigger
+ *     （兼容静态链接的 zlink-rescue 通过 /usr/local/bin/setprop 触发的兜底路径）。
+ *
+ * 禁止使用 fstat，保持 ARMv7 glibc <= 2.30 兼容。
+ */
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#define CFCP_DEV "/dev/cfmoto_cfcp"
+#define IOCTL_CFCP_UPGRADE 0x4544UL
+#define OTA_TRIGGER_PATH "/tmp/sp/ota.trigger"
+#define OTA_TRIGGER_TMP  "/tmp/sp/ota.trigger.tmp"
+#define PACK_PATH        "/media/flash/userdata/GEMINI_PACK.BIN"
+
+static int g_cfcp_fd = -1;
+
+static void hook_log(const char *msg) {
+    long cfd = syscall(SYS_openat, AT_FDCWD, "/dev/console", O_WRONLY | O_NOCTTY, 0);
+    if (cfd >= 0) {
+        syscall(SYS_write, (int)cfd, msg, strlen(msg));
+        syscall(SYS_close, (int)cfd);
+    }
+}
+
+static void write_ota_trigger(const char *name) {
+    long fd = syscall(SYS_openat, AT_FDCWD, OTA_TRIGGER_TMP, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+    char buf[128];
+    int n = snprintf(buf, sizeof(buf), "%s\n", name);
+    if (n > 0) (void)syscall(SYS_write, (int)fd, buf, (size_t)n);
+    (void)syscall(SYS_close, (int)fd);
+    (void)rename(OTA_TRIGGER_TMP, OTA_TRIGGER_PATH);
+}
+
+static uint8_t cfcp_checksum(const uint8_t *buf, size_t len) {
+    uint8_t sum = 0;
+    for (size_t i = 0; i < len; ++i) sum = (uint8_t)(sum + buf[i]);
+    return (uint8_t)(~sum);
+}
+
+static int is_cfcp_path(const char *path) {
+    return path && strcmp(path, CFCP_DEV) == 0;
+}
+
+static int open_virtual_cfcp(void) {
+    static int (*real_openat)(int, const char *, int, ...) = NULL;
+    if (!real_openat) real_openat = dlsym(RTLD_NEXT, "openat");
+    int fd = real_openat ? real_openat(AT_FDCWD, "/dev/null", O_RDWR | O_CLOEXEC, 0)
+                         : (int)syscall(SYS_openat, AT_FDCWD, "/dev/null", O_RDWR | O_CLOEXEC, 0);
+    if (fd >= 0) g_cfcp_fd = fd;
+    return fd;
+}
+
+int open(const char *pathname, int flags, ...) {
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    if (is_cfcp_path(pathname)) return open_virtual_cfcp();
+    static int (*real_open)(const char *, int, ...) = NULL;
+    if (!real_open) real_open = dlsym(RTLD_NEXT, "open");
+    if (!real_open) { errno = ENOSYS; return -1; }
+    return (flags & O_CREAT) ? real_open(pathname, flags, mode) : real_open(pathname, flags);
+}
+
+int open64(const char *pathname, int flags, ...) {
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    if (is_cfcp_path(pathname)) return open_virtual_cfcp();
+    static int (*real_open64)(const char *, int, ...) = NULL;
+    if (!real_open64) real_open64 = dlsym(RTLD_NEXT, "open64");
+    if (!real_open64) { errno = ENOSYS; return -1; }
+    return (flags & O_CREAT) ? real_open64(pathname, flags, mode) : real_open64(pathname, flags);
+}
+
+int openat(int dirfd, const char *pathname, int flags, ...) {
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    if (is_cfcp_path(pathname)) return open_virtual_cfcp();
+    static int (*real_openat)(int, const char *, int, ...) = NULL;
+    if (!real_openat) real_openat = dlsym(RTLD_NEXT, "openat");
+    if (!real_openat) { errno = ENOSYS; return -1; }
+    return (flags & O_CREAT) ? real_openat(dirfd, pathname, flags, mode) : real_openat(dirfd, pathname, flags);
+}
+
+int close(int fd) {
+    if (fd >= 0 && fd == g_cfcp_fd) g_cfcp_fd = -1;
+    static int (*real_close)(int) = NULL;
+    if (!real_close) real_close = dlsym(RTLD_NEXT, "close");
+    return real_close ? real_close(fd) : (int)syscall(SYS_close, fd);
+}
+
+int ioctl(int fd, unsigned long request, ...) {
+    va_list ap;
+    va_start(ap, request);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+
+    if (fd >= 0 && fd == g_cfcp_fd) {
+        if (request == IOCTL_CFCP_UPGRADE) {
+            const uint8_t *fp = (const uint8_t *)arg;
+            if (!fp || fp[0] != 0xfe || fp[1] != 0x5a || fp[2] != 0xaa || fp[3] != 0xa5 ||
+                fp[17] != 0xa5 || fp[18] != 0x55 || fp[19] != 0x5a) {
+                hook_log("[ota-hook] ioctl(0x4544) bad frame markers\n");
+                errno = EINVAL;
+                return -1;
+            }
+            uint8_t want = cfcp_checksum(fp + 4, 12);
+            if (fp[16] != want) {
+                hook_log("[ota-hook] ioctl(0x4544) bad checksum\n");
+                errno = EINVAL;
+                return -1;
+            }
+            hook_log("[ota-hook] ioctl(0x4544) valid -> writing /tmp/sp/ota.trigger\n");
+            write_ota_trigger("GEMINI_PACK.BIN");
+            return 0;
+        }
+        return 0;
+    }
+
+    static int (*real_ioctl)(int, unsigned long, void *) = NULL;
+    if (!real_ioctl) real_ioctl = dlsym(RTLD_NEXT, "ioctl");
+    if (!real_ioctl) { errno = ENOSYS; return -1; }
+    return real_ioctl(fd, request, arg);
+}
+
+int __system_property_set(const char *key, const char *value) {
+    static int (*real_set)(const char *, const char *) = NULL;
+    if (!real_set) real_set = dlsym(RTLD_NEXT, "__system_property_set");
+    int rc = real_set ? real_set(key, value) : 0;
+    if (key && value && strcmp(key, "persist.sys.upgrade") == 0 && strcmp(value, "yes") == 0) {
+        if (access(PACK_PATH, R_OK) == 0) {
+            hook_log("[ota-hook] persist.sys.upgrade=yes with GEMINI_PACK.BIN -> writing /tmp/sp/ota.trigger\n");
+            write_ota_trigger("GEMINI_PACK.BIN");
+        }
+    }
+    return rc;
+}

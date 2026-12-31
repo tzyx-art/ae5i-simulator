@@ -43,7 +43,7 @@ typedef struct {
     double accessory_power_w;  /* 灯光/仪表/控制器静态功耗 */
 } ctrl_cfg_t;
 
-#define TORQUE_PER_PHASE_NM 1.0  /* 72V 轮毂电机近似：19N·m / 18A 额定相电流 ≈ 1.05，取 1.0 */
+#define TORQUE_PER_PHASE_NM 2.8  /* 轮毂电机等效轮端扭矩系数，确保默认 23A 相电流起步加速自然（0→40km/h ~7s） */
 static ctrl_cfg_t g_cfg;
 
 static void ctrl_cfg_load(void) {
@@ -58,13 +58,13 @@ static void ctrl_cfg_load(void) {
     g_cfg.drivetrain_eff = sim_cfg(g_host, "controller", "drivetrain_eff", 0.85);
     g_cfg.accessory_power_w = sim_cfg(g_host, "controller", "accessory_power_w", 15.0);
     if (g_cfg.max_speed_kph < 5.0) g_cfg.max_speed_kph = 5.0;
-    if (g_cfg.max_speed_kph > 500.0) g_cfg.max_speed_kph = 500.0;
+    if (g_cfg.max_speed_kph > 300.0) g_cfg.max_speed_kph = 300.0;
     if (g_cfg.max_rpm < 100.0) g_cfg.max_rpm = 100.0;
-    if (g_cfg.max_rpm > 6000.0) g_cfg.max_rpm = 6000.0;
+    if (g_cfg.max_rpm > 2000.0) g_cfg.max_rpm = 2000.0;
     if (g_cfg.max_phase_current_a < 5.0) g_cfg.max_phase_current_a = 5.0;
-    if (g_cfg.max_phase_current_a > 5000.0) g_cfg.max_phase_current_a = 5000.0;
+    if (g_cfg.max_phase_current_a > 1000.0) g_cfg.max_phase_current_a = 1000.0;
     if (g_cfg.max_dc_current_a < 5.0) g_cfg.max_dc_current_a = 5.0;
-    if (g_cfg.max_dc_current_a > 5000.0) g_cfg.max_dc_current_a = 5000.0;
+    if (g_cfg.max_dc_current_a > 1000.0) g_cfg.max_dc_current_a = 1000.0;
     if (g_cfg.working_voltage_v < 12.0) g_cfg.working_voltage_v = 12.0;
     if (g_cfg.vehicle_mass_kg < 40.0) g_cfg.vehicle_mass_kg = 40.0;
     if (g_cfg.vehicle_mass_kg > 500.0) g_cfg.vehicle_mass_kg = 500.0;
@@ -166,38 +166,64 @@ static void *controller_thread(void *unused) {
         double phase_power_cap = torque_cap * est_omega / g_cfg.drivetrain_eff;
         double power_cap = fmin(dc_power_cap, phase_power_cap);
 
-        /* 速度动力学：油门百分比映射目标车速，平滑跟随；用于得到加速度 a。 */
+        /* 真实纵向动力学：
+         *   母线电流 × 工作电压 → 决定电功率上限 P_dc_cap 与极速天花板（P_wheel_cap = F_drag(v) * v）；
+         *   相电流上限 → 决定低速最大驱动扭矩/加速度 F_phase_cap。
+         * 不再无视功率墙直接一阶插值逼近 max_speed_kph（例如 72V×58A 无法骑到几百 km/h）。 */
         double old_speed = g_speed;
-        double accel_rate = (target_speed >= g_speed) ? 1.8 : (brk > 0 ? 3.0 : 0.9);
-        if (max_speed < 1.0) accel_rate = 3.5;
-        double step = dt * accel_rate;
-        if (step > 1.0) step = 1.0;
-        g_speed += (target_speed - g_speed) * step;
-        if (g_speed < 0.0) g_speed = 0.0;
-        if (g_speed > max_speed) g_speed = max_speed; /* 参数下调后立即受限 */
+        double v_old = g_speed / 3.6;
+        double v_tgt = target_speed / 3.6;
+        double m = g_cfg.vehicle_mass_kg > 30.0 ? g_cfg.vehicle_mass_kg : 195.0;
+        double omega_per_ms = g_wheel_rpm_per_kph * 3.6 * 2.0 * 3.141592653589793 / 60.0;
+        double f_roll = (v_old > 0.05) ? (m * 9.81 * g_cfg.crr) : 0.0;
+        double f_aero = 0.5 * 1.2 * g_cfg.cda * v_old * v_old;
+        double p_dc_avail = fmax(0.0, dc_power_cap - g_cfg.accessory_power_w);
+        double p_wheel_cap = p_dc_avail * g_cfg.drivetrain_eff;
+        double f_phase_cap = torque_cap * omega_per_ms;
+        double f_dc_cap = (v_old > 0.5) ? (p_wheel_cap / v_old) : f_phase_cap;
+        double f_drive_cap = fmin(f_phase_cap, f_dc_cap);
+        double f_drive = 0.0;
+        double f_brake = 0.0;
 
-        /* 物理功率模型：电池端功率 =（滚阻 + 风阻 + 加速惯量）/ η + 附件功耗。
-         * 25 km/h 平地约 0.4kW，47 km/h 约 1.5kW；加速时按 m*a*v 动态抬升。 */
+        if (brk > 0) {
+            f_brake = m * (2.5 + 4.5 * ((double)brk / 100.0));
+        } else if (max_speed < 1.0) {
+            f_brake = m * 3.5;
+        } else if (v_tgt > v_old + 0.05) {
+            /* 比例需求驱动力：接近目标车速时平滑收力，但始终不超过相电流/母线功率物理上限 */
+            double f_demand = m * fmin(6.0, (v_tgt - v_old) * 2.2) + f_roll + f_aero;
+            f_drive = fmin(f_demand, f_drive_cap);
+        } else if (g_cruise_active && v_old > 0.5) {
+            /* 巡航稳速维持 */
+            double f_hold = m * (v_tgt - v_old) * 2.0 + f_roll + f_aero;
+            if (f_hold > 0.0) f_drive = fmin(f_hold, f_drive_cap);
+        } else if (v_old > 0.5 && eff_thr == 0 && !g_cruise_active) {
+            /* 收油滑行：轻微反拖动能回收 */
+            f_brake = fmin(400.0, dc_power_cap) / fmax(v_old, 1.5);
+            if (f_brake > 120.0) f_brake = 120.0;
+        }
+
+        double f_net = f_drive - f_roll - f_aero - f_brake;
+        double accel_phys = f_net / m;
+        double v_new = v_old + accel_phys * dt;
+        if (v_new < 0.0) v_new = 0.0;
+        if (max_speed < 1.0) v_new = 0.0;
+        g_speed = v_new * 3.6;
+        if (g_speed > max_speed) g_speed = max_speed;
+
+        /* 电池端功率 = 驱动轮端机械功率 / η + 附件功耗（严格受 dc_power_cap 约束） */
         double v = g_speed / 3.6;
         double accel_ms2 = (dt > 0.0) ? ((g_speed - old_speed) / 3.6 / dt) : 0.0;
-        double force_roll = g_cfg.vehicle_mass_kg * 9.81 * g_cfg.crr;
-        double force_aero = 0.5 * 1.2 * g_cfg.cda * v * v;
-        double p_road_wheel = (force_roll + force_aero) * v;
+        (void)accel_ms2;
+        double p_road_wheel = (m * 9.81 * g_cfg.crr + 0.5 * 1.2 * g_cfg.cda * v * v) * v;
         double p_road_batt = (v > 0.05) ? (p_road_wheel / g_cfg.drivetrain_eff + g_cfg.accessory_power_w) : 0.0;
-        double p_accel_batt = 0.0;
-        if (eff_thr > 0 || g_cruise_active) {
-            if (accel_ms2 > 0.0) {
-                p_accel_batt = g_cfg.vehicle_mass_kg * accel_ms2 * v / g_cfg.drivetrain_eff;
-            } else if (accel_ms2 < 0.0) {
-                /* 收油减速只回收一小部分，避免出现夸张负功率 */
-                p_accel_batt = -fmin(250.0, g_cfg.vehicle_mass_kg * (-accel_ms2) * v * 0.18);
-            }
-        }
-        double target_power = p_road_batt + p_accel_batt;
-        if (target_speed <= 0.05 && g_speed <= 0.4) target_power = 0.0;
-        /* 回油门/滑行：控制器关闭输出，只保留很弱的能量回收（纯滑行、非巡航） */
-        if (g_speed > 1.0 && eff_thr == 0 && !g_cruise_active) {
+        double target_power = 0.0;
+        if (f_drive > 0.0 && v > 0.05) {
+            target_power = (f_drive * v) / g_cfg.drivetrain_eff + g_cfg.accessory_power_w;
+        } else if (g_speed > 1.0 && eff_thr == 0 && !g_cruise_active) {
             target_power = -fmin(180.0, 0.12 * p_road_batt);
+        } else if (target_speed <= 0.05 && g_speed <= 0.4) {
+            target_power = 0.0;
         }
         if (target_power > power_cap) target_power = power_cap;
         if (target_power < -fmin(400.0, dc_power_cap)) target_power = -fmin(400.0, dc_power_cap);
@@ -207,8 +233,8 @@ static void *controller_thread(void *unused) {
         g_power += (target_power - g_power) * pstep;
         if (g_power > power_cap) g_power = power_cap;
 
-        if (g_speed < 0.4) g_speed = 0.0;
-        if (fabs(g_speed) < 0.4) g_power = 0.0;
+        if (eff_thr == 0 && !g_cruise_active && g_speed < 0.4) g_speed = 0.0;
+        if (fabs(g_speed) < 0.05 && f_drive <= 0.0) g_power = 0.0;
 
         double voltage = g_host->signal_get("battery.voltage_v", g_nominal_voltage);
         if (voltage < 30.0) voltage = g_cfg.working_voltage_v;

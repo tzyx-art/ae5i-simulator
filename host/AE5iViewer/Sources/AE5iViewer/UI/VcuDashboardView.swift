@@ -53,10 +53,10 @@ final class VcuDashboardView: NSView {
         sc.addSubview(well)
 
         let specs: [(String, String, Double, Double, Double, String, Int, Double)] = [
-            ("max_speed_kph", "最高车速（S 档）", 25, 500, 47, "km/h", 0, 1),
-            ("max_rpm", "电机最高转速", 300, 6000, 600, "rpm", 0, 10),
-            ("max_phase_current_a", "相电流上限", 5, 5000, 23, "A", 0, 1),
-            ("max_dc_current_a", "母线电流上限", 5, 5000, 35, "A", 0, 1),
+            ("max_speed_kph", "最高车速（S 档）", 25, 300, 47, "km/h", 0, 1),
+            ("max_rpm", "电机最高转速", 300, 2000, 600, "rpm", 0, 10),
+            ("max_phase_current_a", "相电流上限", 5, 1000, 23, "A", 0, 1),
+            ("max_dc_current_a", "母线电流上限", 5, 1000, 35, "A", 0, 1),
             ("working_voltage_v", "工作电压", 36, 96, 72, "V", 0, 1),
         ]
         for (i, spec) in specs.enumerated() {

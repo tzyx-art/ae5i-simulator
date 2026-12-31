@@ -48,7 +48,7 @@ extension AppDelegate {
         let win = KeyWindow(contentRect: NSRect(x: 0, y: 0, width: WINDOW_W, height: WINDOW_H),
                             styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
                             backing: .buffered, defer: false)
-        win.title = "AE5i 模拟器"
+        win.title = SimPaths.isFullSimMode ? "AE5i 完全仿真模拟器" : "AE5i 模拟器"
         win.titleVisibility = .hidden
         win.titlebarAppearsTransparent = true
         if #available(macOS 11.0, *) { win.titlebarSeparatorStyle = .none }
@@ -82,10 +82,11 @@ extension AppDelegate {
 
         let logo = LogoView(frame: NSRect(x: 98, y: 11, width: 34, height: 34))
         hc.addSubview(logo)
-        titleLabel = glassLabel("AE5i 模拟器", x: 142, y: 27, w: 190, h: 20,
+        titleLabel = glassLabel(SimPaths.isFullSimMode ? "AE5i 完全仿真" : "AE5i 模拟器", x: 142, y: 27, w: 190, h: 20,
                                 font: glassFont(16, .bold, rounded: true), color: GlassColor.ink)
         hc.addSubview(titleLabel)
-        hc.addSubview(glassLabel("高保真电摩仪表模拟器 · 硬件可插拔", x: 142, y: 11, w: 200, h: 14,
+        hc.addSubview(glassLabel(SimPaths.isFullSimMode ? "内置原厂固件 · 10950 真刷机回滚台架" : "高保真电摩仪表模拟器 · 硬件可插拔",
+                                 x: 142, y: 11, w: 200, h: 14,
                                  font: glassFont(9.8, .medium), color: GlassColor.muted))
 
         tabControl = GlassTabBar(frame: NSRect(x: 336, y: 9, width: 352, height: 38), tabs: [
@@ -100,7 +101,10 @@ extension AppDelegate {
         }
         hc.addSubview(tabControl)
 
-        let headerChip = StatusChipView(title: "纯固件运行 · 串口 ttyAMA2 控制", dotColor: GlassColor.green)
+        let headerChip = StatusChipView(
+            title: SimPaths.isFullSimMode ? "完全仿真 · 10950/10086 真刷机闭环" : "纯固件运行 · 串口 ttyAMA2 控制",
+            dotColor: GlassColor.green
+        )
         headerChip.frame = NSRect(x: 1024 - 16 - 262, y: 14, width: 262, height: 28)
         hc.addSubview(headerChip)
         content.addSubview(header)
@@ -291,33 +295,51 @@ extension AppDelegate {
 
         // ---- 卡片 1：固件与运行 ----
         do {
-            let h: CGFloat = 156
+            let h: CGFloat = SimPaths.isFullSimMode ? 174 : 156
             let (_, cv) = addCard(height: h)
             addHeader(cv, title: "固件与运行", symbol: "memorychip", tint: GlassColor.blue,
-                      right: "GEMINI 固件", height: h)
+                      right: SimPaths.isFullSimMode ? "完全仿真 · 内置原厂" : "GEMINI 固件", height: h)
 
-            let firmwareWell = GlassWell(frame: NSRect(x: 12, y: 82, width: 376, height: 34))
+            let wellY: CGFloat = SimPaths.isFullSimMode ? 100 : 82
+            let firmwareWell = GlassWell(frame: NSRect(x: 12, y: wellY, width: 376, height: 34))
             firmwareWell.radius = 12
             cv.addSubview(firmwareWell)
             let docGlyph = GlyphView(symbol: "doc.text", tint: GlassColor.blue, pointSize: 10)
             docGlyph.frame = NSRect(x: 10, y: 9, width: 16, height: 16)
             firmwareWell.addSubview(docGlyph)
-            firmwareLabel = glassLabel("固件：未选择", x: 30, y: 9, w: 242, h: 16,
+            firmwareLabel = glassLabel(SimPaths.isFullSimMode ? "出厂原厂 · 初始化中…" : "固件：未选择", x: 30, y: 9, w: 242, h: 16,
                                        font: glassMono(9.4, .medium), color: GlassColor.ink2)
             firmwareLabel.lineBreakMode = .byTruncatingMiddle
             firmwareWell.addSubview(firmwareLabel)
 
-            let choose = ClosureButton(title: "选择", symbol: "folder", kind: .secondary, fontSize: 11) { [weak self] in
-                self?.chooseFirmwareClicked()
+            if SimPaths.isFullSimMode {
+                let reset = ClosureButton(title: "恢复出厂", symbol: "arrow.counterclockwise", kind: .secondary, fontSize: 10.5) { [weak self] in
+                    self?.factoryResetClicked()
+                }
+                reset.frame = NSRect(x: 277, y: 4, width: 94, height: 26)
+                reset.toolTip = "将激活固件重置为内置官方 SW.1.01.15 并清空持久化 userdata"
+                factoryResetButton = reset
+                firmwareWell.addSubview(reset)
+            } else {
+                let choose = ClosureButton(title: "选择", symbol: "folder", kind: .secondary, fontSize: 11) { [weak self] in
+                    self?.chooseFirmwareClicked()
+                }
+                choose.frame = NSRect(x: 283, y: 4, width: 88, height: 26)
+                choose.toolTip = "选择并校验 GEMINI 固件 BIN（GEMINI 头 / 分区边界 / 大小）"
+                chooseBinButton = choose
+                firmwareWell.addSubview(choose)
             }
-            choose.frame = NSRect(x: 283, y: 4, width: 88, height: 26)
-            choose.toolTip = "选择并校验 GEMINI 固件 BIN（GEMINI 头 / 分区边界 / 大小）"
-            chooseBinButton = choose
-            firmwareWell.addSubview(choose)
+
+            let ip = FullSimFlashStore.localLANIPv4()
+            let off = Int(ProcessInfo.processInfo.environment["AE5I_FWD_OFFSET"] ?? "") ?? 0
+            lanInfoLabel = glassLabel("手机直连：\(ip):\(10950 + off) (OTA) · \(10086 + off) (P2P) · \(18080 + off)",
+                                      x: pad, y: 74, w: innerW, h: 16,
+                                      font: glassMono(9.2, .medium), color: GlassColor.blue)
+            cv.addSubview(lanInfoLabel!)
 
             cv.addSubview(glassLabel("模拟平台", x: pad, y: 53, w: 70, h: 16,
                                      font: glassFont(11, .medium), color: GlassColor.ink2))
-            cv.addSubview(glassLabel("AE5i · Cortex-A9 单核 1 GHz · 固件直跑",
+            cv.addSubview(glassLabel(SimPaths.isFullSimMode ? "AE5i · 9p 持久化 Flash · 虚拟 Bootloader" : "AE5i · Cortex-A9 单核 1 GHz · 固件直跑",
                                      x: 84, y: 53, w: 304, h: 16,
                                      font: glassFont(10.5, .medium), color: GlassColor.ink3))
 
@@ -363,8 +385,11 @@ extension AppDelegate {
                            x: pad, y: ry(0), w: colW, h: rowH, key: KEY_UP, fontSize: 9.8)
             _ = qkeyButton(in: cv, title: "下", symbol: "arrow.down", accent: GlassColor.slate,
                            x: pad + (colW + g), y: ry(0), w: colW, h: rowH, key: KEY_DOWN, fontSize: 9.8)
-            _ = qkeyButton(in: cv, title: "返回", symbol: "arrow.uturn.backward", accent: GlassColor.slate,
-                           x: pad + (colW + g) * 2, y: ry(0), w: colW, h: rowH, key: KEY_BACK, fontSize: 9.8)
+            let backBtn = padButton(in: cv, title: "返回", symbol: "arrow.uturn.backward", accent: GlassColor.slate,
+                                    x: pad + (colW + g) * 2, y: ry(0), w: colW, h: rowH, fontSize: 9.8)
+            backBtn.toolTip = "短按返回；长按 ≥1s 并保持进入倒车 R 档（松手恢复）"
+            backBtn.onDown = { [weak self] in self?.backKeyPress() }
+            backBtn.onUp = { [weak self] in self?.backKeyRelease() }
             _ = qkeyButton(in: cv, title: "SET", symbol: "checkmark", accent: GlassColor.teal,
                            x: pad + (colW + g) * 3, y: ry(0), w: colW, h: rowH, key: KEY_SET, fontSize: 9.8)
 
@@ -420,8 +445,9 @@ extension AppDelegate {
                                        x: pad + (colW + g), y: topY, w: colW, h: rowH, fontSize: 9.8)
             gearDownButton.onDown = { [weak self] in self?.gearDownPress() }
             gearDownButton.onUp = { [weak self] in self?.gearDownRelease() }
-            let startBtn = padButton(in: cv, title: "启动（解除 P 档）", symbol: "play.fill", accent: GlassColor.green,
+            let startBtn = padButton(in: cv, title: "启动 / P 档", symbol: "power", accent: GlassColor.green,
                                      x: pad + (colW + g) * 2, y: topY, w: startW, h: rowH, fontSize: 10.5)
+            startBtn.toolTip = "P 档 ↔ D 档双向切换（与实车一致；挂回 P 档会自动归零油门并解除巡航）"
             startBtn.onDown = { [weak self] in self?.startOrReleasePark() }
             startBtn.onUp = {}
             startVehicleButton = startBtn
@@ -475,7 +501,120 @@ extension AppDelegate {
             gearWell.addSubview(gearStatusLabel)
         }
 
-        // ---- 卡片 4：插件触发器 ----
+        // ---- 卡片 4：雷达触发（BSD 左 / 右 · 远 / 近）----
+        do {
+            let cardH: CGFloat = 96
+            let (_, cv) = addCard(height: cardH)
+            addHeader(cv, title: "雷达触发（BSD）", symbol: "wave.3.left.circle.fill", tint: GlassColor.amber,
+                      right: "远=黄灯 · 近=红闪", height: cardH)
+            let g: CGFloat = 6
+            let rowH: CGFloat = 38
+            let bw = (innerW - g * 4) / 5
+            let y: CGFloat = 14
+            let specs: [(String, String, String, NSColor, String, Int)] = [
+                ("left_far", "左 · 远", "arrow.left", GlassColor.amber, "left", 1),
+                ("left_near", "左 · 近", "exclamationmark.triangle.fill", GlassColor.coral, "left", 2),
+                ("right_far", "右 · 远", "arrow.right", GlassColor.amber, "right", 1),
+                ("right_near", "右 · 近", "exclamationmark.triangle.fill", GlassColor.coral, "right", 2),
+            ]
+            for (i, sp) in specs.enumerated() {
+                let btn = padButton(in: cv, title: sp.1, symbol: sp.2, accent: sp.3,
+                                    x: pad + CGFloat(i) * (bw + g), y: y, w: bw, h: rowH, fontSize: 9.8)
+                btn.onUp = { [weak self] in self?.setRadar(side: sp.4, level: sp.5, label: sp.1) }
+                radarButtons[sp.0] = btn
+            }
+            let offBtn = padButton(in: cv, title: "关", symbol: "xmark", accent: GlassColor.slate,
+                                   x: pad + CGFloat(4) * (bw + g), y: y, w: bw, h: rowH, fontSize: 9.8)
+            offBtn.onUp = { [weak self] in self?.clearRadar() }
+            radarButtons["off"] = offBtn
+        }
+
+        // ---- 卡片 4.5：故障注入（测试中文故障告警条）----
+        do {
+            let cardH: CGFloat = 128
+            let (_, cv) = addCard(height: cardH)
+            addHeader(cv, title: "故障注入（测试告警）", symbol: "exclamationmark.triangle.fill", tint: GlassColor.coral,
+                      right: "fault_list / pop_up", height: cardH)
+            let g: CGFloat = 6
+            let rowH: CGFloat = 34
+            let bw = (innerW - g * 3) / 4
+            let items: [(String, String)] = [
+                ("fault_mcu_uv", "MCU 欠压"),
+                ("fault_throttle", "转把异常"),
+                ("fault_bms_ot", "电池高温"),
+                ("fault_sidestand", "边撑未收"),
+                ("fault_seat", "坐垫未关"),
+                ("fault_tcs", "TCS 故障"),
+            ]
+            for (i, it) in items.enumerated() {
+                let row = i / 4
+                let col = i % 4
+                let y: CGFloat = (row == 0) ? 54 : 14
+                let btn = padButton(in: cv, title: it.1, symbol: "bolt.trianglebadge.exclamationmark",
+                                    accent: GlassColor.coral, x: pad + CGFloat(col) * (bw + g), y: y,
+                                    w: bw, h: rowH, fontSize: 9.4)
+                btn.onUp = { [weak self] in self?.toggleFault(it.0, label: it.1) }
+                faultButtons[it.0] = btn
+            }
+            let chg = padButton(in: cv, title: "充电中", symbol: "bolt.fill",
+                                accent: GlassColor.green, x: pad + CGFloat(2) * (bw + g), y: 14,
+                                w: bw, h: rowH, fontSize: 9.6)
+            chg.onUp = { [weak self] in self?.toggleCharging() }
+            chargingButton = chg
+            let clr = padButton(in: cv, title: "清除故障", symbol: "checkmark.circle",
+                                accent: GlassColor.slate, x: pad + CGFloat(3) * (bw + g), y: 14,
+                                w: bw, h: rowH, fontSize: 9.6)
+            clr.onUp = { [weak self] in self?.clearFaults() }
+        }
+
+        // ---- 卡片 5：胎压传感器（TPMS 前/后轮 胎压 & 温度）----
+        do {
+            let cardH: CGFloat = 174
+            let (_, cv) = addCard(height: cardH)
+            addHeader(cv, title: "胎压传感器（TPMS）", symbol: "gauge.with.dots.needle.33percent", tint: GlassColor.teal,
+                      right: "前/后轮 胎压·胎温", height: cardH)
+            let onBtn = padButton(in: cv, title: "传感器在线", symbol: "antenna.radiowaves.left.and.right",
+                                  accent: GlassColor.teal, x: pad, y: 108, w: 120, h: 30, fontSize: 9.8)
+            onBtn.onUp = { [weak self] in self?.toggleTpms() }
+            tpmsToggleButton = onBtn
+            cv.addSubview(glassLabel("模拟 BLE 胎压广播（状态写入 tpms.state）", x: pad + 128, y: 115, w: innerW - 128, h: 16,
+                                     font: glassFont(9.2, .medium), color: GlassColor.muted))
+
+            // 前轮
+            cv.addSubview(glassLabel("前轮", x: pad, y: 80, w: 34, h: 16, font: glassFont(10.5, .semibold), color: GlassColor.ink))
+            tpmsFrontReadout = glassLabel("2.2 bar (220 kPa) · 32 °C", x: pad + 38, y: 80, w: innerW - 38, h: 16,
+                                          font: glassMono(10.0, .medium), color: GlassColor.ink2, align: .right)
+            cv.addSubview(tpmsFrontReadout!)
+            let fP = GlassSlider(minValue: 100, maxValue: 350, value: 220, accent: GlassColor.teal) { [weak self] _ in
+                self?.tpmsSlidersChanged()
+            }
+            fP.frame = NSRect(x: pad, y: 56, width: (innerW - 10) * 0.56, height: 20)
+            cv.addSubview(fP); tpmsFrontPressureSlider = fP
+            let fT = GlassSlider(minValue: -10, maxValue: 90, value: 32, accent: GlassColor.amber) { [weak self] _ in
+                self?.tpmsSlidersChanged()
+            }
+            fT.frame = NSRect(x: pad + (innerW - 10) * 0.56 + 10, y: 56, width: (innerW - 10) * 0.44, height: 20)
+            cv.addSubview(fT); tpmsFrontTempSlider = fT
+
+            // 后轮
+            cv.addSubview(glassLabel("后轮", x: pad, y: 32, w: 34, h: 16, font: glassFont(10.5, .semibold), color: GlassColor.ink))
+            tpmsRearReadout = glassLabel("2.3 bar (230 kPa) · 34 °C", x: pad + 38, y: 32, w: innerW - 38, h: 16,
+                                         font: glassMono(10.0, .medium), color: GlassColor.ink2, align: .right)
+            cv.addSubview(tpmsRearReadout!)
+            let rP = GlassSlider(minValue: 100, maxValue: 350, value: 230, accent: GlassColor.teal) { [weak self] _ in
+                self?.tpmsSlidersChanged()
+            }
+            rP.frame = NSRect(x: pad, y: 8, width: (innerW - 10) * 0.56, height: 20)
+            cv.addSubview(rP); tpmsRearPressureSlider = rP
+            let rT = GlassSlider(minValue: -10, maxValue: 90, value: 34, accent: GlassColor.amber) { [weak self] _ in
+                self?.tpmsSlidersChanged()
+            }
+            rT.frame = NSRect(x: pad + (innerW - 10) * 0.56 + 10, y: 8, width: (innerW - 10) * 0.44, height: 20)
+            cv.addSubview(rT); tpmsRearTempSlider = rT
+            refreshTpmsUI()
+        }
+
+        // ---- 卡片 5：插件触发器 ----
         do {
             let manifests = TriggerManifest.loadAll()
             var items: [(TriggerManifest, TriggerManifest.Trigger)] = []
@@ -531,6 +670,7 @@ extension AppDelegate {
         refreshThrottleReadout()
         refreshBrakeButtons()
         refreshLampButtons()
+        refreshRadarButtons()
         cruiseButton?.setOn(cruiseOn)
         refreshLaunchControls()
 

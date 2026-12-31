@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -95,6 +96,8 @@ static const char *base_env[] = {
     "LD_HWCAP_MASK=0x00000000",
     "SDK_LATE_START=init.svc.bluetooth_server;init.svc.asserver;init.svc.vsserver",
     "SDK_STEP1_START=init.svc.servicemanager;init.svc.resourcemanager",
+    "HOSTAPD_OPTIMIZE_CONFIG_ACCELERATE_AP_STA_CONNECTION=Y",
+    "PEER_DEV_STORE_FILE=/media/flash/nvm/peer_devices.txt",
     "AE5_CFCP_SIM=1",
     NULL
 };
@@ -146,18 +149,128 @@ static void load_sdkinfo_env(void) {
 }
 
 static void build_launcher_env(void) {
+    int has_settings = (access("/usr/local/lib/libae5settings.so", R_OK) == 0);
     for (int i = 0; i < nenv; ++i) {
         if (strncmp(envp[i], "LD_PRELOAD=", 11) == 0) {
+            const char *rest = envp[i] + 11;
+            const char *hook = "/usr/local/lib/libae5i_sim_ota_hook.so";
+            if (strncmp(rest, hook, strlen(hook)) == 0) {
+                rest += strlen(hook);
+                while (*rest == ' ') rest++;
+            }
             char buf[512];
-            snprintf(buf, sizeof buf,
-                     "LD_PRELOAD=/usr/local/lib/libae5i_sim_core.so /usr/local/lib/libae5settings.so %s",
-                     envp[i] + 11);
+            if (has_settings) {
+                snprintf(buf, sizeof buf,
+                         "LD_PRELOAD=/usr/local/lib/libae5i_sim_core.so /usr/local/lib/libae5settings.so %s",
+                         rest);
+            } else {
+                snprintf(buf, sizeof buf,
+                         "LD_PRELOAD=/usr/local/lib/libae5i_sim_core.so %s",
+                         rest);
+            }
             launcher_envp[i] = strdup(buf);
         } else {
             launcher_envp[i] = strdup(envp[i]);
         }
     }
     launcher_envp[nenv] = NULL;
+}
+
+static void mkdir_parents(const char *path);
+
+static void mount_persistent_userdata(void) {
+    mkdir_parents("/tmp/sp/media/flash/userdata");
+    if (mount("userdata", "/tmp/sp/media/flash/userdata", "9p", 0,
+              "trans=virtio,version=9p2000.L,msize=262144") == 0) {
+        logmsg("[qinit] mounted 9p userdata -> /tmp/sp/media/flash/userdata\n");
+    } else {
+        /* Empty-shell mode has no virtio-9p device attached; ignore silently except console note. */
+        char b[160];
+        snprintf(b, sizeof b, "[qinit] 9p userdata not mounted (%s); using tmpfs\n", strerror(errno));
+        logmsg(b);
+    }
+}
+
+static void run_net_cmd(char *const argv[]) {
+    pid_t p = fork();
+    if (p == 0) {
+        int nfd = open("/dev/null", O_RDWR);
+        if (nfd >= 0) { dup2(nfd, 0); dup2(nfd, 1); dup2(nfd, 2); if (nfd > 2) close(nfd); }
+        execv(argv[0], argv);
+        _exit(127);
+    }
+    if (p > 0) {
+        int st = 0;
+        waitpid(p, &st, 0);
+    }
+}
+
+static const char *find_tool(const char *const candidates[]) {
+    for (int i = 0; candidates[i]; ++i) {
+        if (access(candidates[i], X_OK) == 0) return candidates[i];
+    }
+    return NULL;
+}
+
+static const char *find_sim_netif(void) {
+    DIR *d = opendir("/sys/class/net");
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (de->d_name[0] == '.' || strcmp(de->d_name, "lo") == 0) continue;
+            char path[256];
+            snprintf(path, sizeof path, "/sys/class/net/%s/device/uevent", de->d_name);
+            int fd = open(path, O_RDONLY);
+            if (fd < 0) continue;
+            char buf[512];
+            ssize_t n = read(fd, buf, sizeof(buf) - 1);
+            close(fd);
+            if (n > 0) {
+                buf[n] = 0;
+                if (strstr(buf, "DRIVER=virtio_net")) {
+                    static char ifname[64];
+                    snprintf(ifname, sizeof ifname, "%s", de->d_name);
+                    closedir(d);
+                    return ifname;
+                }
+            }
+        }
+        closedir(d);
+    }
+    return "eth0";
+}
+
+static void setup_sim_network(void) {
+    static const char *const ifc_paths[] = { "/sbin/ifconfig", "/bin/ifconfig", "/usr/sbin/ifconfig", NULL };
+    static const char *const rt_paths[] = { "/sbin/route", "/bin/route", "/usr/sbin/route", NULL };
+    const char *ifc = find_tool(ifc_paths);
+    const char *rt = find_tool(rt_paths);
+    const char *netif = find_sim_netif();
+    if (ifc) {
+        run_net_cmd((char *[]){ (char *)ifc, "lo", "127.0.0.1", "netmask", "255.0.0.0", "up", NULL });
+        run_net_cmd((char *[]){ (char *)ifc, (char *)netif, "10.0.2.15", "netmask", "255.255.255.0", "up", NULL });
+        char msg[128];
+        snprintf(msg, sizeof msg, "[qinit] network configured via ifconfig (lo + %s 10.0.2.15)\n", netif);
+        logmsg(msg);
+    } else {
+        logmsg("[qinit] ifconfig not found; skipping net bringup\n");
+    }
+    if (rt) {
+        run_net_cmd((char *[]){ (char *)rt, "add", "default", "gw", "10.0.2.2", NULL });
+    }
+}
+
+static void mkdir_parents(const char *path) {
+    char tmp[256];
+    snprintf(tmp, sizeof tmp, "%s", path);
+    for (char *p = tmp + 1; *p; ++p) {
+        if (*p == '/') {
+            *p = 0;
+            mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
+    mkdir(tmp, 0755);
 }
 
 static double mono_sec(void) {
@@ -281,6 +394,14 @@ static void start_deferred_services(void) {
     run_bg("as_server", "/usr/local/bin/as_server", "/tmp/sp/log/as_server.log");
     usleep(150000);
     run_bg("device_server", "/usr/local/bin/device_server", "/tmp/sp/log/device_server.log");
+    if (access("/usr/local/bin/networkmanager", X_OK) == 0) {
+        usleep(100000);
+        run_bg("nwserver", "/usr/local/bin/networkmanager", "/tmp/sp/log/nwserver.log");
+    }
+    if (access("/usr/local/bin/bluetooth_server", X_OK) == 0) {
+        usleep(100000);
+        run_bg("bluetooth_server", "/usr/local/bin/bluetooth_server", "/tmp/sp/log/bluetooth_server.log");
+    }
 }
 
 /* CarPlay 接收端：仅 qcarplay=1 时启用。
@@ -392,6 +513,12 @@ static void simctl_handle_line(int fd, char *line) {
                 }
             }
         }
+    } else if (strncmp(line, "FAULT ", 6) == 0) {
+        const char *cmd = line + 6;
+        char buf[128];
+        snprintf(buf, sizeof buf, "%s\n", cmd);
+        simctl_write_atomic("/tmp/sp/fault.cmd", buf);
+        simctl_send(fd, "FAULT_OK\n", 9);
     } else if (strcmp(line, "PING") == 0) {
         simctl_send(fd, "PONG\n", 5);
     }
@@ -450,6 +577,40 @@ static void spawn_simctl(void) {
         clock_gettime(CLOCK_MONOTONIC, &nowts);
         long nowms = nowts.tv_sec * 1000L + nowts.tv_nsec / 1000000L;
         if (nowms - last_tel_push_ms >= 400) {
+            if (access("/tmp/sp/ota.trigger", R_OK) == 0) {
+                int ofd = open("/tmp/sp/ota.trigger", O_RDONLY);
+                char fname[128] = "GEMINI_PACK.BIN";
+                if (ofd >= 0) {
+                    ssize_t on = read(ofd, fname, sizeof(fname) - 1);
+                    close(ofd);
+                    if (on > 0) {
+                        fname[on] = 0;
+                        while (on > 0 && (fname[on - 1] == '\n' || fname[on - 1] == '\r' || fname[on - 1] == ' '))
+                            fname[--on] = 0;
+                    }
+                    if (!fname[0]) strcpy(fname, "GEMINI_PACK.BIN");
+                }
+                unlink("/tmp/sp/ota.trigger");
+                usleep(300000);
+                sync();
+                char ppath[256];
+                snprintf(ppath, sizeof ppath, "/media/flash/userdata/%s", fname);
+                int pfd = open(ppath, O_RDONLY);
+                off_t psz = (pfd >= 0) ? lseek(pfd, 0, SEEK_END) : -1;
+                if (pfd >= 0) close(pfd);
+                if (psz >= 1048576) {
+                    char msg[200], logb[220];
+                    int mn = snprintf(msg, sizeof msg, "OTA_FLASH %s\n", fname);
+                    snprintf(logb, sizeof logb, "[qinit] OTA_FLASH %s (%lld bytes)\n", fname, (long long)psz);
+                    logmsg(logb);
+                    if (mn > 0) simctl_send(fd, msg, (size_t)mn);
+                } else {
+                    char logb[220];
+                    snprintf(logb, sizeof logb, "[qinit] OTA_FLASH ignored: %s missing/small (%lld)\n",
+                             ppath, (long long)psz);
+                    logmsg(logb);
+                }
+            }
             int tfd = open("/tmp/sp/telemetry.env", O_RDONLY);
             if (tfd >= 0) {
                 char tel[8192];
@@ -486,6 +647,12 @@ static void start_all_services(void) {
     run_bg("vs_server", "/usr/local/bin/vs_server", "/tmp/sp/log/vs_server.log");
     run_bg("as_server", "/usr/local/bin/as_server", "/tmp/sp/log/as_server.log");
     run_bg("device_server", "/usr/local/bin/device_server", "/tmp/sp/log/device_server.log");
+    if (access("/usr/local/bin/networkmanager", X_OK) == 0) {
+        run_bg("nwserver", "/usr/local/bin/networkmanager", "/tmp/sp/log/nwserver.log");
+    }
+    if (access("/usr/local/bin/bluetooth_server", X_OK) == 0) {
+        run_bg("bluetooth_server", "/usr/local/bin/bluetooth_server", "/tmp/sp/log/bluetooth_server.log");
+    }
 }
 
 /* 静态开机画面调色板：纯黑 / 深灰 / 浅灰 / 纯白（极简黑白 4 级灰阶） */
@@ -906,6 +1073,7 @@ int main(void) {
     if (cfd >= 0) { dup2(cfd, 0); dup2(cfd, 1); dup2(cfd, 2); if (cfd > 2) close(cfd); }
     logmsg("[qinit] start\n");
     mkdir("/tmp/sp", 0755); mkdir("/tmp/sp/config", 0755);
+    mount_persistent_userdata();
 
     setup_binderfs();
     int chfd = open("/dev/chunkmem", O_RDWR | O_CREAT, 0666);
@@ -921,11 +1089,16 @@ int main(void) {
     int eb = open("/proc/sys/kernel/core_pattern", O_WRONLY);
     if (eb >= 0) { close(eb); }
 
+    int has_ota_hook = (access("/usr/local/lib/libae5i_sim_ota_hook.so", R_OK) == 0);
     for (int i = 0; base_env[i]; i++) {
         if (strncmp(base_env[i], "AE5_CFCP_SIM=", 13) == 0) {
             char cfcp_env[32];
             snprintf(cfcp_env, sizeof cfcp_env, "AE5_CFCP_SIM=%d", cfcp_sim);
             addenv(cfcp_env);
+        } else if (strncmp(base_env[i], "LD_PRELOAD=", 11) == 0 && has_ota_hook) {
+            char pl[512];
+            snprintf(pl, sizeof pl, "LD_PRELOAD=/usr/local/lib/libae5i_sim_ota_hook.so %s", base_env[i] + 11);
+            addenv(pl);
         } else {
             addenv(base_env[i]);
         }
@@ -946,6 +1119,14 @@ int main(void) {
     }
 
     ensure_machine_id();
+    setup_sim_network();
+
+    pid_t rescue_pid = -1;
+    double rescue_restart_at = 0.0;
+    if (access("/usr/local/bin/zlink-rescue", X_OK) == 0) {
+        rescue_pid = run_bg_env("zlink-rescue", "/usr/local/bin/zlink-rescue",
+                                "/tmp/sp/log/zlink-rescue-stdout.log", envp);
+    }
 
     /* qzui=0（原厂 Launcher 宿主）时先把后台服务和 Launcher 拉起来，与 0.6s 开机动画并行，
      * 让预算好的 LVGL 首帧在开机动画结束后立刻接管屏幕，而不是再等 Launcher 事件循环。 */
@@ -967,6 +1148,14 @@ int main(void) {
             run_bg("as_server", "/usr/local/bin/as_server", "/tmp/sp/log/as_server.log");
             qsleep(300);
             run_bg("device_server", "/usr/local/bin/device_server", "/tmp/sp/log/device_server.log");
+            if (access("/usr/local/bin/networkmanager", X_OK) == 0) {
+                qsleep(200);
+                run_bg("nwserver", "/usr/local/bin/networkmanager", "/tmp/sp/log/nwserver.log");
+            }
+            if (access("/usr/local/bin/bluetooth_server", X_OK) == 0) {
+                qsleep(200);
+                run_bg("bluetooth_server", "/usr/local/bin/bluetooth_server", "/tmp/sp/log/bluetooth_server.log");
+            }
         }
         qsleep(1000);
         qsleep(2000);
@@ -1021,6 +1210,14 @@ int main(void) {
                 run_bg("as_server", "/usr/local/bin/as_server", "/tmp/sp/log/as_server.log");
                 qsleep(300);
                 run_bg("device_server", "/usr/local/bin/device_server", "/tmp/sp/log/device_server.log");
+                if (access("/usr/local/bin/networkmanager", X_OK) == 0) {
+                    qsleep(200);
+                    run_bg("nwserver", "/usr/local/bin/networkmanager", "/tmp/sp/log/nwserver.log");
+                }
+                if (access("/usr/local/bin/bluetooth_server", X_OK) == 0) {
+                    qsleep(200);
+                    run_bg("bluetooth_server", "/usr/local/bin/bluetooth_server", "/tmp/sp/log/bluetooth_server.log");
+                }
             }
             qsleep(1000);
             qsleep(2000);
@@ -1050,6 +1247,75 @@ int main(void) {
     }
 
     for (;;) {
+        if (rescue_pid > 0) {
+            int rst = 0;
+            pid_t rr = waitpid(rescue_pid, &rst, WNOHANG);
+            if (rr == rescue_pid) {
+                char fb[128];
+                snprintf(fb, sizeof fb, "[qinit] zlink-rescue exited status=%d, restarting in 1s\n", rst);
+                logmsg(fb);
+                rescue_pid = -1;
+                rescue_restart_at = mono_sec() + 1.0;
+            }
+        } else if (rescue_restart_at > 0.0 && mono_sec() >= rescue_restart_at) {
+            rescue_restart_at = 0.0;
+            if (access("/usr/local/bin/zlink-rescue", X_OK) == 0) {
+                rescue_pid = run_bg_env("zlink-rescue", "/usr/local/bin/zlink-rescue",
+                                        "/tmp/sp/log/zlink-rescue-stdout.log", envp);
+            }
+        }
+
+        if (access("/tmp/sp/fault.cmd", R_OK) == 0) {
+            int ffd = open("/tmp/sp/fault.cmd", O_RDONLY);
+            char fbuf[128] = {0};
+            if (ffd >= 0) {
+                ssize_t fn = read(ffd, fbuf, sizeof(fbuf) - 1);
+                close(ffd);
+                if (fn > 0) {
+                    while (fn > 0 && (fbuf[fn - 1] == '\n' || fbuf[fn - 1] == '\r' || fbuf[fn - 1] == ' '))
+                        fbuf[--fn] = 0;
+                }
+            }
+            unlink("/tmp/sp/fault.cmd");
+            if (strcmp(fbuf, "kill_launcher") == 0) {
+                if (launcher_pid > 0) {
+                    kill(launcher_pid, SIGKILL);
+                    int kst = 0;
+                    waitpid(launcher_pid, &kst, 0);
+                    launcher_pid = -1;
+                }
+                logmsg("[qinit] FAULT kill_launcher\n");
+            } else if (strcmp(fbuf, "restart_launcher") == 0) {
+                if (launcher_pid > 0) {
+                    kill(launcher_pid, SIGKILL);
+                    int kst = 0;
+                    waitpid(launcher_pid, &kst, 0);
+                    launcher_pid = -1;
+                }
+                chdir("/application");
+                launcher_pid = run_bg_env("Launcher", "/application/bin/Launcher",
+                                          "/tmp/sp/log/launcher.log", launcher_envp);
+                logmsg("[qinit] FAULT restart_launcher\n");
+            } else if (strcmp(fbuf, "crash_loop") == 0) {
+                if (launcher_pid > 0) {
+                    kill(launcher_pid, SIGKILL);
+                    int kst = 0;
+                    waitpid(launcher_pid, &kst, 0);
+                    launcher_pid = -1;
+                }
+                mkdir_parents("/media/flash/userdata/zlink");
+                write_text_file("/media/flash/userdata/zlink/.boot_strikes", "3\n");
+                chdir("/application");
+                launcher_pid = run_bg_env("Launcher", "/application/bin/Launcher",
+                                          "/tmp/sp/log/launcher.log", launcher_envp);
+                logmsg("[qinit] FAULT crash_loop\n");
+            } else if (fbuf[0]) {
+                char fb[160];
+                snprintf(fb, sizeof fb, "[qinit] FAULT unknown=%s\n", fbuf);
+                logmsg(fb);
+            }
+        }
+
         if (launcher_pid > 0) {
             int st = 0;
             pid_t r = waitpid(launcher_pid, &st, WNOHANG);

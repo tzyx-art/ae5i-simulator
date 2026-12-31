@@ -10,19 +10,33 @@ extension AppDelegate {
         let external = monitorAliveAtStart && !qemu.running
         let running = qemu.running || external
         stopButton?.isEnabled = qemu.running || external
-        chooseBinButton?.isEnabled = !running && !overlayBuilding
-        startButton?.isEnabled = !running && !overlayBuilding && firmwareReady
+        chooseBinButton?.isEnabled = !running && !overlayBuilding && !otaFlashing
+        factoryResetButton?.isEnabled = !overlayBuilding && !otaFlashing && SimPaths.isFullSimMode
+        startButton?.isEnabled = !running && !overlayBuilding && !otaFlashing && firmwareReady
         startButton?.toolTip = startButton?.isEnabled == true ? "启动所选固件的 QEMU 模拟器" : "请先选择有效的 GEMINI 固件，并在关机状态点击"
-        if !firmwareReady && !overlayBuilding && firmwareLabel != nil {
+        if !firmwareReady && !overlayBuilding && firmwareLabel != nil && !SimPaths.isFullSimMode {
             firmwareLabel.stringValue = "固件：未选择"
         }
         if external {
             titleLabel?.stringValue = "外部 QEMU 查看模式"
             modeLabel?.stringValue = "模式：外部进程"
         } else if running {
-            modeLabel?.stringValue = "平台：AE5i · 固件直跑 · 实时"
+            modeLabel?.stringValue = SimPaths.isFullSimMode ? "平台：AE5i · 完全仿真 · 10950 可刷写" : "平台：AE5i · 固件直跑 · 实时"
         } else {
             modeLabel?.stringValue = "平台：AE5i · Cortex-A9 单核"
+        }
+        refreshFullSimLabels()
+    }
+
+    func refreshFullSimLabels() {
+        if SimPaths.isFullSimMode, let st = fullSimStore?.state {
+            let tag = st.source == "stock" ? "出厂原厂" : "已刷入 #\(st.flashCount)"
+            firmwareLabel?.stringValue = "\(tag) · \(st.software)"
+        }
+        if let label = lanInfoLabel {
+            let ip = FullSimFlashStore.localLANIPv4()
+            let off = Int(ProcessInfo.processInfo.environment["AE5I_FWD_OFFSET"] ?? "") ?? 0
+            label.stringValue = "手机直连：\(ip):\(10950 + off) (OTA) · \(10086 + off) (P2P) · \(18080 + off)"
         }
     }
 
@@ -76,14 +90,20 @@ extension AppDelegate {
             return
         }
         do {
-            try qemu.start(initramfs: initrd)
+            try qemu.start(
+                initramfs: initrd,
+                userdataDir: fullSimStore?.userdataDir ?? SimPaths.fullSimUserdataDir,
+                defaultBindAll: true
+            )
             resetForNewBoot()
             vnc.start()
             control.start()
             monitorAliveAtStart = false
             refreshLaunchControls()
-            statusLabel.stringValue = "QEMU 已启动：AE5i 固件直跑 · \(bin.lastPathComponent)"
-            vlog("started qemu firmware=\(bin.lastPathComponent) initrd=\(initrd.path)")
+            statusLabel.stringValue = SimPaths.isFullSimMode
+                ? "完全仿真已启动：支持 10950 / 10086 真刷机与回滚"
+                : "QEMU 已启动：AE5i 固件直跑 · \(bin.lastPathComponent)"
+            vlog("started qemu firmware=\(bin.lastPathComponent) initrd=\(initrd.path) fullSim=true")
         } catch {
             statusLabel.stringValue = "启动失败：\(error.localizedDescription)"
             if ProcessInfo.processInfo.environment["AE5I_AUTOSTART"] != "1" {
@@ -143,12 +163,13 @@ extension AppDelegate {
         }
     }
 
-    func prepareFirmwareBIN(_ url: URL) {
+    func prepareFirmwareBIN(_ url: URL, autostart: Bool? = nil) {
         overlayBuilding = true
         selectedBIN = nil
         overlayInitrd = nil
         firmwareLabel.stringValue = "固件：正在读取 \(url.lastPathComponent)…"
         refreshLaunchControls()
+        let shouldAutostart = autostart ?? (ProcessInfo.processInfo.environment["AE5I_AUTOSTART"] == "1")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             do {
@@ -171,11 +192,12 @@ extension AppDelegate {
                     self.selectedBIN = url
                     self.overlayInitrd = out
                     self.overlayBuilding = false
+                    self.otaFlashing = false
                     self.firmwareLabel.stringValue = "固件：\(url.lastPathComponent) · \(info.software)"
                     self.statusLabel.stringValue = "固件已通过校验并准备就绪，点击「开机」运行所选固件"
                     self.refreshLaunchControls()
                     self.vlog("firmware prepared bin=\(url.path) version=\(info.software) initrd=\(out.path)")
-                    if ProcessInfo.processInfo.environment["AE5I_AUTOSTART"] == "1" {
+                    if shouldAutostart {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
                             guard let self = self, !self.qemu.running else { return }
                             self.vlog("autostart")
@@ -186,15 +208,85 @@ extension AppDelegate {
             } catch {
                 DispatchQueue.main.async {
                     self.overlayBuilding = false
+                    self.otaFlashing = false
                     self.selectedBIN = nil
                     self.overlayInitrd = nil
                     self.firmwareLabel.stringValue = "固件：未选择"
                     self.statusLabel.stringValue = "固件读取失败：\(error.localizedDescription)"
                     self.refreshLaunchControls()
                     self.vlog("firmware prepare failed: \(error.localizedDescription)")
-                    if ProcessInfo.processInfo.environment["AE5I_AUTOSTART"] != "1" {
+                    if !shouldAutostart {
                         self.showAlert("固件不可用", error.localizedDescription)
                     }
+                }
+            }
+        }
+    }
+
+    // MARK: - 完全仿真模式：虚拟 Bootloader 切包重启与恢复出厂
+
+    func handleOtaFlashTriggered(filename: String) {
+        guard let store = fullSimStore else {
+            vlog("OTA_FLASH ignored: fullSimStore not initialized (\(filename))")
+            return
+        }
+        guard !otaFlashing else {
+            vlog("OTA_FLASH ignored: flash already in progress")
+            return
+        }
+        otaFlashing = true
+        let packURL = store.userdataDir.appendingPathComponent(filename)
+        vlog("virtual bootloader: OTA_FLASH triggered file=\(packURL.path)")
+        statusLabel?.stringValue = "虚拟 Bootloader：正在校验并刷写 \(filename)…"
+        refreshLaunchControls()
+        stopClicked()
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            do {
+                let nextState = try store.applyOtaImage(packURL: packURL)
+                self.vlog("virtual bootloader: committed active.bin version=\(nextState.software) flashCount=\(nextState.flashCount) sha256=\(nextState.sha256)")
+                DispatchQueue.main.async {
+                    self.statusLabel?.stringValue = "刷写成功（#\(nextState.flashCount) · \(nextState.software)），正在重启进入新固件…"
+                    self.refreshFullSimLabels()
+                    self.prepareFirmwareBIN(store.activeBinURL, autostart: true)
+                }
+            } catch {
+                self.vlog("virtual bootloader: rejected \(filename): \(error.localizedDescription)")
+                DispatchQueue.main.async {
+                    self.otaFlashing = false
+                    self.statusLabel?.stringValue = "虚拟 Bootloader 拒绝升级包：\(error.localizedDescription)（保留旧固件并重启）"
+                    self.refreshLaunchControls()
+                    self.startClicked()
+                }
+            }
+        }
+    }
+
+    @objc func factoryResetClicked(clearUserdata: Bool = true) {
+        guard SimPaths.isFullSimMode, let stockBin = SimPaths.bundledStockFirmware, let store = fullSimStore else { return }
+        guard !otaFlashing else { return }
+        otaFlashing = true
+        vlog("factory reset requested (clearUserdata=\(clearUserdata))")
+        statusLabel?.stringValue = "正在恢复出厂官方固件 SW.1.01.15…"
+        refreshLaunchControls()
+        stopClicked()
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            do {
+                let st = try store.factoryReset(stockBin: stockBin, clearUserdata: clearUserdata)
+                self.vlog("factory reset done version=\(st.software) sha256=\(st.sha256)")
+                DispatchQueue.main.async {
+                    self.refreshFullSimLabels()
+                    self.prepareFirmwareBIN(store.activeBinURL, autostart: true)
+                }
+            } catch {
+                self.vlog("factory reset failed: \(error.localizedDescription)")
+                DispatchQueue.main.async {
+                    self.otaFlashing = false
+                    self.statusLabel?.stringValue = "恢复出厂失败：\(error.localizedDescription)"
+                    self.refreshLaunchControls()
                 }
             }
         }

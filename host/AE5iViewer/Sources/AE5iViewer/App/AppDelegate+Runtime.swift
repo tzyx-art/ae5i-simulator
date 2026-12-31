@@ -297,6 +297,10 @@ extension AppDelegate {
         let dt = min(0.1, max(0, now.timeIntervalSince(lastThrottleTick)))
         lastThrottleTick = now
         if throttleSlider.isDragging { return }
+        if cruiseOn {
+            throttleReturning = false
+            return
+        }
         if gearState == 0 {
             throttleReturning = false
             throttleSlider.doubleValue = 0

@@ -40,6 +40,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var startVehicleButton: PadButton!
     var cruiseButton: PadButton!
     var lampButtons: [String: PadButton] = [:]
+    var radarButtons: [String: PadButton] = [:]
+    var faultButtons: [String: PadButton] = [:]
+    var chargingButton: PadButton?
 
     var timer: Timer?
     var busy = false
@@ -61,6 +64,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var selectedBIN: URL?
     var overlayInitrd: URL?
     var overlayBuilding = false
+    var fullSimStore: FullSimFlashStore?
+    var otaFlashing = false
+    var factoryResetButton: ClosureButton?
+    var lanInfoLabel: NSTextField?
     var previewImages: [NSImage] = []
     var previewActive = false
     var previewStart = Date()
@@ -101,8 +108,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var gearBeforeReverse: Int?
     var gearDownHeld = false
     var gearDownLongWork: DispatchWorkItem?
+    var backKeyHeld = false
+    var backLongWork: DispatchWorkItem?
     var leftBrakeOn = false
     var rightBrakeOn = false
+
+    var tpmsToggleButton: PadButton?
+    var tpmsFrontPressureSlider: GlassSlider?
+    var tpmsRearPressureSlider: GlassSlider?
+    var tpmsFrontTempSlider: GlassSlider?
+    var tpmsRearTempSlider: GlassSlider?
+    var tpmsFrontReadout: NSTextField?
+    var tpmsRearReadout: NSTextField?
 
     var keySeq: UInt32 = 1
     // Host 只产生真实物理输入（开关/霍尔油门/刹车/档位/灯光）；电池/温度/ABS/TPMS 等由独立插件模型产生。
@@ -111,6 +128,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         "auto_hold": "0", "big_light": "1", "pos_light": "1",
         "high_beam": "0", "turn_left": "0", "turn_right": "0", "hazard": "0",
         "ready": "2", "auto_lamp": "1", "cruise": "0",
+        "tpms_on": "1", "tpms_front_kpa": "220", "tpms_rear_kpa": "230",
+        "tpms_front_c": "32", "tpms_rear_c": "34",
     ]
     // 定速巡航：物理开关 → switches/controller 插件 → CFCP cruise_shock_level + CruiseControl 灯。
     var cruiseOn = false
@@ -157,6 +176,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.vcuView.update(dict)
             self.batteryView?.update(dict)
         }
+        control.onOtaFlash = { [weak self] fname in
+            self?.handleOtaFlashTriggered(filename: fname)
+        }
         loadPreviewImages()
         monitorAliveAtStart = Monitor.probe()
         initialLog = readBootLog()
@@ -178,9 +200,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         refreshLaunchControls()
         timer = Timer.scheduledTimer(withTimeInterval: 0.033, repeats: true) { [weak self] _ in self?.tick() }
         tick()
+        let store = FullSimFlashStore(rootDir: SimPaths.fullSimDir)
+        try? FileManager.default.createDirectory(at: store.rootDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: store.userdataDir, withIntermediateDirectories: true)
+        fullSimStore = store
         if let binPath = ProcessInfo.processInfo.environment["AE5I_FIRMWARE_BIN"], !binPath.isEmpty {
             vlog("auto prepare firmware \(binPath)")
             prepareFirmwareBIN(URL(fileURLWithPath: binPath))
+        } else if let stockBin = SimPaths.bundledStockFirmware {
+            do {
+                let fs = try store.ensureInitialized(stockBin: stockBin)
+                vlog("full-sim initialized source=\(fs.source) version=\(fs.software) flashCount=\(fs.flashCount) dir=\(store.rootDir.path)")
+                refreshFullSimLabels()
+                prepareFirmwareBIN(store.activeBinURL, autostart: true)
+            } catch {
+                statusLabel.stringValue = "完全仿真初始化失败：\(error.localizedDescription)"
+                vlog("full-sim init failed: \(error.localizedDescription)")
+            }
         } else if ProcessInfo.processInfo.environment["AE5I_AUTOSTART"] == "1" {
             vlog("autostart skipped: AE5I_FIRMWARE_BIN not set")
         }

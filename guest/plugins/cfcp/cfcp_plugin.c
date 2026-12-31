@@ -31,6 +31,7 @@
 
 #define CFCP_DEV "/dev/cfmoto_cfcp"
 #define IOCTL_CFCP_TX 0x4512
+#define IOCTL_CFCP_UPGRADE 0x4544
 #define IOCTL_CFCP_START 0x4545
 #define FRAME_HDR 0x44
 
@@ -48,6 +49,8 @@
 #define PROP_SET_ITEM4 0x21707073u
 #define PROP_SET_ITEM6 0x21709304u
 #define PROP_CRUISE_SHOCK 0x21709603u
+#define PROP_FAULT_LIST   0x21709602u
+#define PROP_POP_UP       0x21709605u
 
 typedef struct {
     int poison;
@@ -61,6 +64,12 @@ static unsigned char g_stream[8192];
 static size_t g_stream_len, g_stream_off;
 static uint64_t g_last_build_ms;
 static unsigned g_read_calls, g_read_ok, g_tx_calls, g_nl_reads, g_nl_frames;
+/* Stateful setItem1..4,6 with realistic non-zero defaults so vehicle_signals.c any_nonzero() accepts them. */
+static unsigned char g_set_item1[8]  = { 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+static unsigned char g_set_item2[8]  = { 0x00, 0x01, 0x02, 0x40, 0x00, 0x00, 0x00, 0x00 };
+static unsigned char g_set_item3[10] = { 0x01, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00 };
+static unsigned char g_set_item4[8]  = { 0x50, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00 };
+static unsigned char g_set_item6[8]  = { 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 
 static uint64_t mono_ms(void) { return sim_mono_ms(); }
 
@@ -135,7 +144,8 @@ static void build_stream(void) {
     g_stream_off = 0;
 
     uint64_t now = mono_ms();
-    int phase_on = ((now / 350u) & 1u) == 0;
+    static int s_prev_turn_any = 0;
+    static uint64_t s_turn_on_ms = 0;
 
     int gear = clamp(iround(sig("switch.gear", 0.0)), 0, 5);
     int drive_mode = clamp(iround(sig("switch.drive_mode", 1.0)), 0, 3);
@@ -150,7 +160,10 @@ static void build_stream(void) {
     int auto_lamp = clamp(iround(sig("switch.auto_lamp", 1.0)), 0, 3);
 
     int speed_kph = clamp(iround(sig("ctrl.speed_kph", 0.0)), 0, 500);
-    int power_w = iround(sig("ctrl.power_w", 0.0));
+    int charging = sig("switch.charging", 0.0) > 0.5;
+    int power_w = (charging && gear == 0)
+                      ? iround(sig("battery.power_w", -450.0))
+                      : iround(sig("ctrl.power_w", 0.0));
     int range_km = clamp(iround(sig("battery.range_km", 128.0)), 0, 9999);
     int bms_pct = clamp(iround(sig("battery.soc_pct", 76.0)), 0, 100);
     int battery_pct = bms_pct;
@@ -162,10 +175,21 @@ static void build_stream(void) {
     int cruise = sig("ctrl.cruise_active", 0.0) > 0.5;
     int cruise_speed = clamp(iround(sig("ctrl.cruise_speed_kph", 0.0)), 0, 500);
     int abs_off = sig("chassis.abs_off", 0.0) > 0.5;
-    int abs_fault = sig("chassis.abs_fault", 0.0) > 0.5;
+    int abs_fault = (sig("chassis.abs_fault", 0.0) > 0.5) || (sig("switch.abs_fault", 0.0) > 0.5);
     int tcs = sig("chassis.tcs_enabled", 1.0) > 0.5;
-    int low_temp_warn = 0, bsd_left = 0, bsd_right = 0, bsd_status = 0, fcw = 0, rcw = 0;
+    int low_temp_warn = sig("sensor.low_temp_warn", 0.0) > 0.5;
+    int bsd_left = clamp(iround(sig("radar.bsd_left", 0.0)), 0, 2);
+    int bsd_right = clamp(iround(sig("radar.bsd_right", 0.0)), 0, 2);
+    int bsd_status = clamp(iround(sig("radar.bsd_status", 1.0)), 0, 3);
+    int fcw = clamp(iround(sig("radar.fcw", 0.0)), 0, 3);
+    int rcw = clamp(iround(sig("radar.rcw", 0.0)), 0, 3);
 
+    int turn_any = (hazard || turn_left || turn_right) ? 1 : 0;
+    if (turn_any && !s_prev_turn_any) {
+        s_turn_on_ms = now;
+    }
+    s_prev_turn_any = turn_any;
+    int phase_on = turn_any ? ((((now - s_turn_on_ms) / 350u) & 1u) == 0) : 0;
     int tl = hazard ? phase_on : (turn_left ? phase_on : 0);
     int tr = hazard ? phase_on : (turn_right ? phase_on : 0);
 
@@ -177,6 +201,8 @@ static void build_stream(void) {
     /* lamp[5] bit7:6 = LAMP_CruiseControl（官方 indicator_lamp 表） */
     lamp[5] = (unsigned char)((cruise ? 1 : 0) << 6);
     lamp[6] = (unsigned char)((auto_lamp & 3) << 6);
+    /* lamp[8] bits5-4 = charging_lamp（官方 indicator_lamp 表） */
+    lamp[8] = (unsigned char)((charging ? 1 : 0) << 4);
     lamp[11] = (unsigned char)(((tl & 3) << 6) | ((tr & 3) << 4) |
                                ((big_light & 3) << 2) | (pos_light & 3));
     lamp[12] = (unsigned char)(high_beam & 3);
@@ -191,7 +217,9 @@ static void build_stream(void) {
     append_frame(PROP_PILOTLIGHT_POP, pop, sizeof pop);
 
     int speed_x10 = clamp(speed_kph * 10, 0, 5000);
-    uint32_t speed_word = (uint32_t)speed_x10;
+    /* GD32 high-16-bit raw wheel sample: (speed_x10 >= 250) ? (speed_x10 + 1) : 0 */
+    uint32_t hi = (speed_x10 >= 250) ? (uint32_t)(speed_x10 + 1) : 0u;
+    uint32_t speed_word = ((hi & 0xFFFFu) << 16) | ((uint32_t)speed_x10 & 0xFFFFu);
     int pwr_raw = power_w * 10 + 300000;
     unsigned char info1[20] = {0};
     wr32(info1 + 0, speed_word);
@@ -257,13 +285,25 @@ static void build_stream(void) {
     cruise_p[1] = (unsigned char)(cs & 0xff);
     append_frame(PROP_CRUISE_SHOCK, cruise_p, sizeof cruise_p);
 
-    unsigned char z8[8] = {0};
-    unsigned char z10[10] = {0};
-    append_frame(PROP_SET_ITEM1, z8, sizeof z8);
-    append_frame(PROP_SET_ITEM2, z8, sizeof z8);
-    append_frame(PROP_SET_ITEM3, z10, sizeof z10);
-    append_frame(PROP_SET_ITEM4, z8, sizeof z8);
-    append_frame(PROP_SET_ITEM6, z8, sizeof z8);
+    append_frame(PROP_SET_ITEM1, g_set_item1, sizeof g_set_item1);
+    append_frame(PROP_SET_ITEM2, g_set_item2, sizeof g_set_item2);
+    append_frame(PROP_SET_ITEM3, g_set_item3, sizeof g_set_item3);
+    append_frame(PROP_SET_ITEM4, g_set_item4, sizeof g_set_item4);
+    append_frame(PROP_SET_ITEM6, g_set_item6, sizeof g_set_item6);
+
+    /* 故障注入帧：0x21709602 fault_list (12B) & 0x21709605 pop_up (8B) */
+    unsigned char fl[12] = {0};
+    if (sig("fault.mcu_uv", 0.0) > 0.5)   fl[0] |= (1u << 2);
+    if (sig("fault.throttle", 0.0) > 0.5) fl[1] |= (1u << 5);
+    if (sig("fault.bms_ot", 0.0) > 0.5)   fl[7] |= (1u << 6);
+    append_frame(PROP_FAULT_LIST, fl, sizeof fl);
+
+    unsigned char pu[8] = {0};
+    if (sig("fault.sidestand", 0.0) > 0.5) pu[0] |= (1u << 1);
+    if (sig("fault.seat", 0.0) > 0.5)      pu[1] |= (1u << 4);
+    if (sig("fault.tcs", 0.0) > 0.5)       pu[3] |= (1u << 4);
+    append_frame(PROP_POP_UP, pu, sizeof pu);
+
     g_last_build_ms = now;
 }
 
@@ -375,9 +415,45 @@ static void poison_oops(int fd, unsigned long req) {
     for (;;) pause();
 }
 
+static uint8_t cfcp_checksum(const unsigned char *buf, size_t len) {
+    uint8_t sum = 0;
+    for (size_t i = 0; i < len; ++i) sum = (uint8_t)(sum + buf[i]);
+    return (uint8_t)(~sum);
+}
+
 static int cfcp_plugin_ioctl(void *vctx, unsigned long request, void *arg) {
     cfcp_ctx_t *ctx = (cfcp_ctx_t *)vctx;
     if (!ctx) { errno = EBADF; return -1; }
+    /* Real rcar-taurus-cfcp.ko (0x10028.c): ioctl(0x4544) does NOT dereference private_data,
+     * so it succeeds even on a poison/secondary fd (critical for zlink-rescue). */
+    if (request == IOCTL_CFCP_UPGRADE) {
+        const unsigned char *fp = (const unsigned char *)arg;
+        if (!fp || fp[0] != 0xfe || fp[1] != 0x5a || fp[2] != 0xaa || fp[3] != 0xa5 ||
+            fp[17] != 0xa5 || fp[18] != 0x55 || fp[19] != 0x5a) {
+            cfcp_log("ioctl UPGRADE(0x4544) bad frame markers");
+            errno = EINVAL;
+            return -1;
+        }
+        uint8_t want = cfcp_checksum(fp + 4, 12);
+        if (fp[16] != want) {
+            cfcp_log("ioctl UPGRADE(0x4544) bad checksum got=0x%02x want=0x%02x", fp[16], want);
+            errno = EINVAL;
+            return -1;
+        }
+        if (g_host) g_host->signal_set("ota.upgrade_triggered", 1.0);
+        {
+            long tfd = syscall(SYS_openat, AT_FDCWD, "/tmp/sp/ota.trigger.tmp",
+                               O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (tfd >= 0) {
+                static const char msg[] = "GEMINI_PACK.BIN\n";
+                (void)syscall(SYS_write, (int)tfd, msg, sizeof(msg) - 1);
+                (void)syscall(SYS_close, (int)tfd);
+                (void)rename("/tmp/sp/ota.trigger.tmp", "/tmp/sp/ota.trigger");
+            }
+        }
+        cfcp_log("ioctl UPGRADE(0x4544) ok (poison=%d) -> ota.upgrade_triggered=1 + ota.trigger", ctx->poison);
+        return 0;
+    }
     if (ctx->poison) {
         cfcp_log("ioctl poison req=0x%lx", request);
         if (request == IOCTL_CFCP_START) poison_oops(-1, request);
@@ -392,8 +468,21 @@ static int cfcp_plugin_ioctl(void *vctx, unsigned long request, void *arg) {
         unsigned tc = __sync_add_and_fetch(&g_tx_calls, 1);
         const unsigned char *fp = (const unsigned char *)arg;
         unsigned prop = fp ? (unsigned)fp[16] | ((unsigned)fp[17] << 8) | ((unsigned)fp[18] << 16) | ((unsigned)fp[19] << 24) : 0;
-        cfcp_log("ioctl primary TX(0x4512) #%u arg=%p prop=0x%x b0=%u b24=%u", tc, arg, prop,
-                 fp ? fp[0] : 0, fp ? fp[24] : 0);
+        unsigned blen = fp ? (unsigned)fp[48] | ((unsigned)fp[49] << 8) | ((unsigned)fp[50] << 16) | ((unsigned)fp[51] << 24) : 0;
+        if (fp && blen > 0 && blen <= 1024) {
+            const unsigned char *pl = fp + FRAME_HDR;
+            if (prop == PROP_SET_ITEM1 && blen <= sizeof g_set_item1) memcpy(g_set_item1, pl, blen);
+            else if (prop == PROP_SET_ITEM2 && blen <= sizeof g_set_item2) {
+                memcpy(g_set_item2, pl, blen);
+                if (blen >= 2 && g_host) {
+                    g_host->signal_set("cfcp.tcs_cmd", (double)(g_set_item2[1] ? 1 : 0));
+                }
+            }
+            else if (prop == PROP_SET_ITEM3 && blen <= sizeof g_set_item3) memcpy(g_set_item3, pl, blen);
+            else if (prop == PROP_SET_ITEM4 && blen <= sizeof g_set_item4) memcpy(g_set_item4, pl, blen);
+            else if (prop == PROP_SET_ITEM6 && blen <= sizeof g_set_item6) memcpy(g_set_item6, pl, blen);
+        }
+        cfcp_log("ioctl primary TX(0x4512) #%u arg=%p prop=0x%x blen=%u", tc, arg, prop, blen);
         return 0;
     }
     return 0;
@@ -406,6 +495,9 @@ static int cfcp_plugin_close(void *vctx) {
 
 static int cfcp_plugin_init(const ae5i_sim_host_t *host) {
     g_host = host;
+    if (g_host) {
+        g_host->signal_set("cfcp.tcs_cmd", (double)(g_set_item2[1] ? 1 : 0));
+    }
     if (host && host->state_dir) {
         snprintf(g_log_path, sizeof g_log_path, "%s/cfcp-driver-sim.log", host->log_dir ? host->log_dir : "/tmp/sp/log");
     }

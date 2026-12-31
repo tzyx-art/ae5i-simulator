@@ -82,6 +82,11 @@ static void *battery_thread(void *unused) {
             }
         }
         double power = g_host->signal_get("ctrl.power_w", 0.0);
+        double charging = g_host->signal_get("switch.charging", 0.0);
+        double gear = g_host->signal_get("switch.gear", 0.0);
+        if (charging > 0.5 && (int)(gear + 0.5) == 0) {
+            power = -450.0;
+        }
         double fallback_cur = g_host->signal_get("ctrl.dc_current_a", 0.0);
         double ocv = g_empty_v + (g_full_v - g_empty_v) * (g_soc / 100.0);
         double v = ocv - g_last_current * g_r_ohm;

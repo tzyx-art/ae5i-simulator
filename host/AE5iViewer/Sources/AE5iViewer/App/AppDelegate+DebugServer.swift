@@ -89,6 +89,10 @@ extension AppDelegate {
             if let bin = selectedBIN { s["firmware"] = bin.lastPathComponent }
             s["firmwareOverlay"] = overlayInitrd?.path ?? ""
             s["overlayBuilding"] = overlayBuilding
+            s["fullSimMode"] = SimPaths.isFullSimMode
+            s["otaFlashing"] = otaFlashing
+            s["lanIP"] = FullSimFlashStore.localLANIPv4()
+            if let fs = fullSimStore?.state { s["flashState"] = fs.asDictionary }
             s["selectedTab"] = tabControl?.selectedIndex ?? -1
             s["status"] = statusLabel?.stringValue ?? ""
             s["gearState"] = gearState
@@ -126,7 +130,7 @@ extension AppDelegate {
                 "ok": true,
                 "service": "ae5i-simulator-debug",
                 "port": Int(debugServer.port),
-                "endpoints": ["/state", "/telemetry", "/logs", "/screenshot.png", "POST /input", "POST /config"]
+                "endpoints": ["/state", "/telemetry", "/logs", "/screenshot.png", "/flash_state", "POST /input", "POST /config", "POST /fault", "POST /factory_reset"]
             ])
         }
         if req.method == "GET" && (path == "/state" || path == "/status") {
@@ -201,6 +205,42 @@ extension AppDelegate {
             if Thread.isMainThread { apply() } else { DispatchQueue.main.sync(execute: apply) }
             return DebugHTTPResponse.json(result)
         }
+        if req.method == "GET" && path == "/flash_state" {
+            var body: [String: Any] = ["fullSimMode": SimPaths.isFullSimMode]
+            let read: () -> Void = {
+                body["otaFlashing"] = self.otaFlashing
+                body["lanIP"] = FullSimFlashStore.localLANIPv4()
+                if let fs = self.fullSimStore?.state { body["flashState"] = fs.asDictionary }
+            }
+            if Thread.isMainThread { read() } else { DispatchQueue.main.sync(execute: read) }
+            return DebugHTTPResponse.json(body)
+        }
+        if req.method == "POST" && path == "/factory_reset" {
+            guard SimPaths.isFullSimMode else {
+                return DebugHTTPResponse.json(["ok": false, "error": "not in full-sim mode"], status: 400)
+            }
+            var clearUserdata = true
+            if let obj = try? JSONSerialization.jsonObject(with: req.body) as? [String: Any],
+               let c = obj["clear_userdata"] as? Bool {
+                clearUserdata = c
+            }
+            let kick: () -> Void = { [self] in self.factoryResetClicked(clearUserdata: clearUserdata) }
+            if Thread.isMainThread { kick() } else { DispatchQueue.main.sync(execute: kick) }
+            return DebugHTTPResponse.json(["ok": true, "clear_userdata": clearUserdata])
+        }
+        if req.method == "POST" && path == "/fault" {
+            guard let obj = try? JSONSerialization.jsonObject(with: req.body) as? [String: Any],
+                  let cmd = obj["cmd"] as? String,
+                  ["kill_launcher", "restart_launcher", "crash_loop"].contains(cmd) else {
+                return DebugHTTPResponse.json(["error": "body: {\"cmd\":\"kill_launcher|restart_launcher|crash_loop\"}"], status: 400)
+            }
+            var ok = false
+            let sendIt: () -> Void = { [self] in
+                ok = self.control.sendFault(cmd)
+            }
+            if Thread.isMainThread { sendIt() } else { DispatchQueue.main.sync(execute: sendIt) }
+            return DebugHTTPResponse.json(["ok": ok, "cmd": cmd], status: ok ? 200 : 503)
+        }
         if req.method == "POST" && path == "/input" {
             guard let obj = try? JSONSerialization.jsonObject(with: req.body) as? [String: Any] else {
                 return DebugHTTPResponse.json(["error": "body must be JSON object"], status: 400)
@@ -230,7 +270,8 @@ extension AppDelegate {
                 }
                 if let patch = obj["state"] as? [String: Any] {
                     let allowed = ["throttle", "brake", "gear", "drive_mode", "auto_hold", "big_light", "pos_light",
-                                   "high_beam", "turn_left", "turn_right", "hazard", "ready", "auto_lamp", "cruise"]
+                                   "high_beam", "turn_left", "turn_right", "hazard", "ready", "auto_lamp", "cruise",
+                                   "charging", "bsd_left", "bsd_right", "bsd_status", "fcw", "rcw", "low_temp_warn", "abs_fault"]
                     for (k, raw) in patch where allowed.contains(k) {
                         let v: String
                         if let d = raw as? Double { v = String(Int(d.rounded())) } else if let i = raw as? Int { v = "\(i)" } else { v = "\(raw)" }

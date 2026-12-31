@@ -12,6 +12,7 @@ final class SimControlClient {
     var onConnected: (() -> Void)?
     var onDisconnected: (() -> Void)?
     var onTelemetry: (([String: String]) -> Void)?
+    var onOtaFlash: ((String) -> Void)?
 
     private let queue = DispatchQueue(label: "ae5i.sim.control")
     private let socketPath: String
@@ -49,6 +50,11 @@ final class SimControlClient {
             self.retryTimer = nil
             self.closeSocket(notify: false)
         }
+    }
+
+    @discardableResult
+    func sendFault(_ cmd: String) -> Bool {
+        send("FAULT \(cmd)")
     }
 
     @discardableResult
@@ -158,6 +164,13 @@ final class SimControlClient {
     }
 
     private func handleLine(_ line: String) {
+        if line.hasPrefix("OTA_FLASH ") {
+            let fname = String(line.dropFirst("OTA_FLASH ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !fname.isEmpty {
+                DispatchQueue.main.async { [weak self] in self?.onOtaFlash?(fname) }
+            }
+            return
+        }
         if line.hasPrefix("TELEMETRY ") {
             let payload = String(line.dropFirst("TELEMETRY ".count))
             var dict: [String: String] = [:]
