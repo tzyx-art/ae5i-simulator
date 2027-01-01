@@ -360,7 +360,8 @@ extension AppDelegate {
 
         // ---- 卡片 2：左手按键 ----
         do {
-            let cardH: CGFloat = 236
+            // 原 4 行（236）+ 新增「按住 10 秒：下 + SET」整行（40 + 8 间距）
+            let cardH: CGFloat = 284
             let (_, cv) = addCard(height: cardH)
             addHeader(cv, title: "左手按键", symbol: "square.grid.2x2.fill", tint: GlassColor.slate,
                       right: "13 键 · 含左刹车", height: cardH)
@@ -413,6 +414,15 @@ extension AppDelegate {
                                         accent: GlassColor.coral, x: pad, y: ry(3), w: innerW, h: rowH, fontSize: 11)
             leftBrakeButton.onDown = { [weak self] in self?.leftBrakeDown() }
             leftBrakeButton.onUp = { [weak self] in self?.leftBrakeUp() }
+
+            // 物理组合键按住：先按住「下」，0.5s 后再按住「SET」；鼠标保持约 10s，松手/失焦松开。
+            // 固件识别 DOWN+SET 持续按住（zlink-os >=5s；官方固件约 10s）→ 救砖/安全模式，打开 10086 等端口。
+            let combo = padButton(in: cv, title: "按住 10 秒：下 + SET（10086）", symbol: "hand.tap.fill",
+                                  accent: GlassColor.coral, x: pad, y: ry(4), w: innerW, h: rowH, fontSize: 10.2)
+            combo.toolTip = "鼠标按住模拟实车物理组合键：先按住「下」保持，0.5 秒后再按住「SET」（顺序不可反）；保持约 10 秒后松开鼠标，窗口失焦也会自动松开。固件识别后进入救砖/安全模式并打开 10086 等端口。"
+            combo.onDown = { [weak self] in self?.rescueComboDown() }
+            combo.onUp = { [weak self] in self?.rescueComboUp() }
+            rescueComboButton = combo
         }
 
         // ---- 卡片 3：右手与油门 ----

@@ -82,7 +82,8 @@ curl -s -X POST -H 'Content-Type: application/json' \
 - `turn_left`、`turn_right`、`hazard`、`high_beam`、`low_beam`
 - `gear_up`、`gear_down`（进入 R 需像 UI 一样长按；单次 `gear_down` 只降一档）
 - `brake_left_down` / `brake_left_up`、`brake_right_down` / `brake_right_up`
-- `focus_loss`（模拟失焦，取消刹车/倒车长按等保持项）
+- `focus_loss`（模拟失焦，取消刹车/倒车长按/下+SET 组合键等保持项）
+- `rescue_combo_down` / `rescue_combo_up`（等价按住/松开左手「按住 10 秒：下 + SET（10086）」按钮：先按下下、0.5s 后再按 SET，松开先松 SET 隔 80ms 再松下）
 
 支持的 `state` 键：`throttle`(0..100)、`brake`(0/1)、`gear`(0..5)、`drive_mode`、`auto_hold`、`big_light`、`pos_light`、`high_beam`、`turn_left`、`turn_right`、`hazard`、`ready`、`auto_lamp`、`cruise`(0/1)。
 

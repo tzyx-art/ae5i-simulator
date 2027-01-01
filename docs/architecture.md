@@ -38,7 +38,7 @@
 ## 2. 数据链路
 
 ### 2.1 用户输入 → 固件
-- 面板按键：`KEY seq key mode hold` → simctl 原子写 `/tmp/sp/ae5.key` → `keyinject` 注入 OEM QKey。
+- 面板按键：`KEY seq key mode hold` → simctl 原子写 `/tmp/sp/ae5.key` → `keyinject` 注入 OEM QKey。左手面板底部「按住 10 秒：下 + SET（10086）」按钮：mouseDown 先按住「下」，0.5s 后按住「SET」；mouseUp 先松 SET、隔 80ms 再松下（避免 keyinject 30ms 轮询覆盖丢事件），窗口失焦同样立即松开；固件识别 DOWN+SET 持续按住（zlink-os KeyService >=5s 触发救砖/安全模式并确保 10086 等端口；官方固件约 10s）后生效。
 - 物理输入（档位/灯光/刹车/油门百分比/Ready）：`CTRL throttle=.. brake=.. gear=.. drive_mode=.. ...` → `/tmp/sp/controls`。
 - 触发器：`TRIGGER seq <plugin> <trigger> [arg...]` → `/tmp/sp/trigger` → core 调 `plugin->on_trigger`。
 - 固件设备访问：Launcher 打开 `/dev/cfmoto_cfcp` → 核心按设备路径分发给 `cfcp` 插件；`cfcp` 从信号表取 `switch.* / hall.* / ctrl.* / battery.* / sensor.* / chassis.* / tpms.*` 拼帧。核心支持 `AE5I_SIM_ONLY=id1,id2` 白名单（只加载指定插件），供 `/usr/local/bin/cfcp_probe` 等诊断/回归探针使用；探针的 `0x4566` 语义（坏指针 EFAULT、毒 fd oops）以及 TX(`0x4512/0x4522/0x4532`)/UPGRADE(`0x4544`) 的坏指针 EFAULT 由 `tests/sim/cfcp_probe.py` 在 v025 回归中端到端验证。`/usr/local/bin/cfcp_probe` 只在 runtime 目录含该文件时由 overlay 注入，`package_dmg.sh` 会把它从 dist App 的 `sim-runtime` 删掉（正式 App 不携带回归探针；回归用 `AE5I_SIM_RUNTIME_DIR=build/guest/rootfs` 注入）。
@@ -121,5 +121,5 @@ telemetry：每 200ms 将信号表写 /tmp/sp/telemetry.env；init simctl 变化
 仓库提供通用**触发器接口 + manifest 动态按钮**，不再为每个固件功能写死 Host UI：
 - 插件实现 `on_trigger(trigger, arg)`，把事件翻译成目标固件私有接口（Binder/AIDL/本地服务 socket/文件信号/蓝牙协议等）。
 - `manifest.json` 声明按钮标题、触发 id、默认参数；Host 自动在「插件触发器」卡片生成按钮并发送 `TRIGGER`。
-- 示例：`iphone_notify` 的模拟通知/来电/挂断。
+- 示例：`iphone_notify` 的模拟通知/来电/挂断。固件侧读取 `/media/flash/userdata/zlink/zlink-notify.log`（每行 `icon\ttitle\tbody`，图标 `notify_wechat/notify_qq/notify_bell`，Qt 皮肤每秒轮询弹 toast）；模拟器插件按同格式追加行——`notify` 参数形如 `微信: 新消息`（按文本识别图标、冒号拆标题/正文），`call` 写铃铛「来电」toast，`hangup` 仅清 `phone.call_active`（文件协议无撤回字段）。
 - CarPlay 具体协议桥接（AirPlay/MFi/Binder/蓝牙 PBAP/MAP 等）尚无固件接口定义，仓库保留 `init` 的 `qcarplay=1` 钩子作为后续接入点；接入时按上述方式新增触发器插件即可，不需要改 Host。

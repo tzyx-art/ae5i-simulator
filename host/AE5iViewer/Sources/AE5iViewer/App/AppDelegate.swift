@@ -111,6 +111,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var gearDownLongWork: DispatchWorkItem?
     var backKeyHeld = false
     var backLongWork: DispatchWorkItem?
+    // 下 + SET 按住组合键（鼠标按住期间保持；松手/失焦松开；先按下再按住 SET，顺序不可反）
+    var rescueComboHeld = false
+    var rescueComboSetDownSent = false
+    var rescueComboSetDownWork: DispatchWorkItem?
+    var rescueComboReleaseWork: DispatchWorkItem?
+    var rescueComboGen = 0
+    var rescueComboButton: PadButton?
     var leftBrakeOn = false
     var rightBrakeOn = false
 

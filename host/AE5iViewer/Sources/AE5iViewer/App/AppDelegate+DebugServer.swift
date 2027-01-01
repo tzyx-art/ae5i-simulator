@@ -254,6 +254,8 @@ extension AppDelegate {
                     case "brake_right_down": rightBrakeDown()
                     case "brake_right_up": rightBrakeUp()
                     case "focus_loss": cancelHeldControlsOnFocusLoss()
+                    case "rescue_combo_down": rescueComboDown()
+                    case "rescue_combo_up": rescueComboUp()
                     default: result["warning"] = "unknown action \(action)"
                     }
                 }

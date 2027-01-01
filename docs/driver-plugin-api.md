@@ -138,7 +138,7 @@ init simctl 原子写 `/tmp/sp/trigger`，核心 `trigger_dispatch_thread` 每 5
 - 模型插件：`guest/plugins/controller/controller_plugin.c`、`battery`、`switches`、`hall`。
 - 配置驱动传感器：`guest/plugins/tpms/tpms_plugin.c`、`thermals`、`abs_tcs`。
 - 协议桥：`guest/plugins/cfcp/cfcp_plugin.c`。
-- 触发器范例：`guest/plugins/iphone_notify/iphone_notify_plugin.c` + `manifest.json`。
+- 触发器范例：`guest/plugins/iphone_notify/iphone_notify_plugin.c` + `manifest.json`（内置实现按固件通知文件格式追加 `/media/flash/userdata/zlink/zlink-notify.log`，Qt 皮肤轮询弹 toast）。
 - DEVICE 模板：`guest/examples/example_sensor.c`（`make example`）。
 
 ## 7. 编写与打包流程

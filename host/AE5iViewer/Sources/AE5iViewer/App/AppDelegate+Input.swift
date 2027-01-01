@@ -113,18 +113,62 @@ extension AppDelegate {
         statusLabel.stringValue = String(format: "自定义按键 QKey 0x%x", KEY_CUSTOM)
     }
 
-    @objc func otaComboClicked() {
-        statusLabel.stringValue = "OTA 组合键：按下 ▼ + SET，保持 5 秒…"
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            self.injectKeyDown(KEY_DOWN)
-            usleep(300_000)
-            self.injectKeyDown(KEY_SET)
-            usleep(5_000_000)
-            self.injectKeyUp(KEY_SET)
-            self.injectKeyUp(KEY_DOWN)
-            DispatchQueue.main.async { self.statusLabel.stringValue = "OTA 组合键已松开" }
+    // MARK: - 下 + SET 按住组合键（鼠标按住保持，松手/失焦松开）
+
+    /// 按下：先按下「下」并保持，短暂间隔后再按住「SET」并保持（顺序不能反）；
+    /// 期间不自动松开，由按钮 mouseUp 或窗口失焦触发 rescueComboUp()。
+    /// 固件侧（zlink-os 皮肤 KeyService）识别 DOWN+SET 持续按住 >=5s 进入救砖/安全模式并确保 10086
+    /// 等应急端口；官方固件阈值约 10s，所以鼠标按住约 10 秒再松开即可覆盖两种实现。
+    func rescueComboDown() {
+        guard !rescueComboHeld else { return }
+        rescueComboHeld = true
+        rescueComboSetDownSent = false
+        rescueComboGen &+= 1
+        rescueComboSetDownWork?.cancel()
+        rescueComboSetDownWork = nil
+        rescueComboReleaseWork?.cancel()
+        rescueComboReleaseWork = nil
+        injectKeyDown(KEY_DOWN)  // 1) 先按下「下」保持住
+        rescueComboButton?.setOn(true)
+        statusLabel.stringValue = "按住组合键：下 已按下…（稍后按住 SET）"
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.rescueComboHeld, !self.rescueComboSetDownSent else { return }
+            self.rescueComboSetDownWork = nil
+            self.rescueComboSetDownSent = true
+            self.injectKeyDown(KEY_SET)  // 2) 再按住「SET」（顺序不可反）
+            self.statusLabel.stringValue = "按住组合键：下 + SET 保持中…（约 10 秒后松手；失焦自动松开）"
         }
+        rescueComboSetDownWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    /// 松开：先松 SET 再松下；若 SET 还没到触发时间则取消定时并只松下。
+    func rescueComboUp() {
+        guard rescueComboHeld else { return }
+        rescueComboHeld = false
+        rescueComboSetDownWork?.cancel()
+        rescueComboSetDownWork = nil
+        rescueComboReleaseWork?.cancel()
+        rescueComboReleaseWork = nil
+        rescueComboButton?.setOn(false)
+        if rescueComboSetDownSent {
+            rescueComboSetDownSent = false
+            injectKeyUp(KEY_SET)
+            // keyinject 每 30ms 轮询 /tmp/sp/ae5.key，连续两次 KEY 会在同一轮询周期内互相覆盖、丢掉前一条
+            // （实测 SET up 被 DOWN up 覆盖 → 固件一直以为 SET 还按着）。因此 SET 松开后隔 80ms 再松下，
+            // 保证两条释放各自落进独立的轮询周期。gen 防止这 80ms 内再次按下时旧回调误松新按下的 DOWN。
+            let gen = rescueComboGen
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self, self.rescueComboGen == gen else { return }
+                self.rescueComboReleaseWork = nil
+                self.injectKeyUp(KEY_DOWN)
+            }
+            rescueComboReleaseWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
+        } else {
+            injectKeyUp(KEY_DOWN)
+        }
+        statusLabel.stringValue = "组合键已松开（下 / SET）"
     }
 
     func sendMonitorKey(_ name: String, label: String? = nil) {
@@ -461,6 +505,8 @@ extension AppDelegate {
 
     /// 失焦/窗口切走：立即松开所有刹车、取消失控中的长按，避免按键卡住。
     func cancelHeldControlsOnFocusLoss() {
+        // 下+SET 按住组合键：失焦立即松开（先松 SET 再松下），避免固件侧按键卡住
+        if rescueComboHeld { rescueComboUp() }
         brakeOffWork?.cancel()
         brakeOffWork = nil
         brakePulsePending = false
