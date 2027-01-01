@@ -157,4 +157,4 @@ tests/host/run.sh
 tests/sim/boot_regression.sh
 ```
 
-覆盖：stock / v0.25 / 毒包启动、`sdk_laterc/app_laterc` 加载与 `SP_CONFIG_MODEL_GEMINI_PROJECT_CODE=AE5I`、毒包 `open #2 -> POISON` + 4 次退避重启后 `Launcher crash loop disabled`；v0.25 用例还会用 guest 内固件自带的 `getprop/setprop` 跑 `tests/sim/guest_props_probe.py`（跨进程读写、ro 只写一次、`ctl.stop/start` 与 `init.svc.*` 状态）。
+覆盖：stock / v0.25 / 毒包启动、`sdk_laterc/app_laterc` 加载与 `SP_CONFIG_MODEL_GEMINI_PROJECT_CODE=AE5I`、毒包 `open #2 -> POISON` + 4 次退避重启后 `Launcher crash loop disabled`；v0.25 用例还会用 guest 内固件自带的 `getprop/setprop` 跑 `tests/sim/guest_props_probe.py`（跨进程读写、ro 只写一次、`ctl.stop/start` 与 `init.svc.*` 状态、Launcher `/proc/<pid>/environ` 的 `SP_CONFIG_MODEL_*`）；另有一个 synthetic `init.rc`（经 `AE5I_SIM_PLATFORM_DIR` 覆盖 `/init.rc`）验证 `late-init → trigger early-boot/boot` 后 qinit 外部序列跳过不重复、运行期属性动作再 `trigger boot` 仍可重复执行。

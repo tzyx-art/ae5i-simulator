@@ -200,7 +200,7 @@ extension AppDelegate {
             let loopDisabled = log.contains("Launcher crash loop disabled")
             if loopDisabled != launcherCrashLoop {
                 launcherCrashLoop = loopDisabled
-                if loopDisabled { vlog("launcher crash loop disabled by init (4 crashes/4min)") }
+                if loopDisabled { vlog("launcher crash loop disabled by init (5th crash within 4min after 4 restarts)") }
             }
             /* 以最近一次事件为准：exit 晚于最近一次 started Launcher 才算“当前已退出”，
              * 避免瞬态崩溃重启成功后仍一直显示已退出 */

@@ -86,6 +86,73 @@ run_case() {
 LATERC_MARKERS=("rc laterc: parse /usr/local/sdkinfo.rc" "rc laterc: parse /application/appinfo.rc" "PROJECT_CODE=AE5I")
 run_case stock "$FW_STOCK" 40 "property service ready" "first_frame ms=" "${LATERC_MARKERS[@]}"
 run_case v025 "$FW_V025" 40 "property service ready" "first_frame ms=" "started p2ptoolserver" "started nwserver" "${LATERC_MARKERS[@]}"
+# synthetic init.rc：验证启动阶段 trigger 顺序与去重（经 AE5I_SIM_PLATFORM_DIR 以 platform 树覆盖 /init.rc）
+# 预期：late-init 内 trigger early-boot/boot 已执行 → qinit 外部序列跳过（各一条 skipped），
+#       固件运行期属性动作再 trigger boot 仍执行一次 → rc trigger boot 共 2 次。
+if [ "${SKIP_TRIGGER_CASE:-0}" != "1" ]; then
+  SYN="$OUT/synthetic-platform"
+  rm -rf "$SYN"; mkdir -p "$SYN"
+  cp -R "$ROOT/platform/." "$SYN/"
+  cat > "$SYN/init.rc" <<'RC'
+on early-init
+    setprop test.phase early-init
+on init
+    setprop test.phase init
+on late-init
+    setprop test.phase late-init
+    trigger early-boot
+    trigger boot
+    setprop test.retrigger 1
+on property:test.retrigger=1
+    trigger boot
+on early-boot
+    setprop test.phase early-boot
+on boot
+    setprop test.phase boot
+service syn_dummy /bin/true
+    disabled
+RC
+  cleanup_procs
+  rm -f "$CONSOLE" /tmp/ae5i-host.log /tmp/ae5i-qemu.log
+  echo "== case trigger-order (synthetic init.rc)"
+  AE5I_SIM_PLATFORM_DIR="$SYN" AE5I_SIM_RUNTIME_DIR="$RUNTIME" AE5I_FIRMWARE_BIN="$FW_STOCK" AE5I_AUTOSTART=1 \
+    "$APP" > "$OUT/trigger-order.host.log" 2>&1 &
+  app_pid=$!
+  waited=0
+  while [ "$waited" -lt 40 ]; do
+    sleep 1; waited=$((waited+1))
+    grep -q "rc trigger boot skipped" "$CONSOLE" 2>/dev/null && break
+  done
+  cp -f "$CONSOLE" "$OUT/trigger-order.console.log" 2>/dev/null || true
+  if python3 - "$OUT/trigger-order.console.log" <<'PY'
+import re, sys
+txt = open(sys.argv[1], errors='replace').read().replace('\r', '')
+lines = txt.splitlines()
+def exact(pat):
+    return sum(1 for l in lines if re.search(r'\] ' + pat + r'$', l))
+ok = True
+def chk(name, got, want):
+    global ok
+    print(f"  {name}: got={got} want={want} [{'ok' if got == want else 'FAIL'}]")
+    if got != want:
+        ok = False
+chk("trigger late-init executed", exact(r'rc trigger late-init'), 1)
+chk("trigger early-boot executed", exact(r'rc trigger early-boot'), 1)
+chk("trigger boot executed (late-init + runtime retrigger)", exact(r'rc trigger boot'), 2)
+chk("early-boot skipped by qinit sequence", sum(1 for l in lines if 'rc trigger early-boot skipped (already fired during boot sequence)' in l), 1)
+chk("boot skipped by qinit sequence", sum(1 for l in lines if 'rc trigger boot skipped (already fired during boot sequence)' in l), 1)
+chk("boot phase setprop count", sum(1 for l in lines if 'rc setprop test.phase=boot' in l), 2)
+if not ok:
+    print('\n'.join(lines[-40:]))
+sys.exit(0 if ok else 1)
+PY
+  then
+    echo "  PASS trigger-order (${waited}s)"
+  else
+    echo "  FAIL trigger-order"; FAIL=1
+  fi
+  kill -9 "$app_pid" 2>/dev/null || true
+fi
 if [ "${SKIP_POISON:-0}" != "1" ]; then
   run_case poison "$FW_POISON" 80 "ZLINK_UI_ACTIVE='1'" "open #2 -> POISON" "Launcher exited signal=11" "Launcher crash loop disabled"
 fi

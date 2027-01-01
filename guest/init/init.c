@@ -1856,8 +1856,10 @@ int main(void) {
     mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
     mkdir("/dev/pts", 0755); mkdir("/dev/shm", 0777);
     mount("devpts", "/dev/pts", "devpts", 0, NULL);
-    signal(SIGPIPE, SIG_IGN); /* 属性 socket 写已关闭客户端不因 SIGPIPE 退出（不依赖 PID1 默认忽略） */
     load_wait_scale();
+    /* 注意：这里不全局忽略 SIGPIPE——否则 fork/exec 出来的固件服务会继承该 disposition，
+     * 与“原厂 init 未忽略 SIGPIPE”的行为（写断管道应被终止而非返回 EPIPE）产生细微差异。
+     * 属性 socket 回包自身用 MSG_NOSIGNAL / SO_NOSIGPIPE 防 SIGPIPE（见 prop_service.c）。 */
 
     int cfd = open("/dev/console", O_WRONLY);
     if (cfd >= 0) { dup2(cfd, 0); dup2(cfd, 1); dup2(cfd, 2); if (cfd > 2) close(cfd); }
