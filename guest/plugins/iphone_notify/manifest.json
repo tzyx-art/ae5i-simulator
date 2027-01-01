@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "iphone_notify",
   "title": "iPhone 通知",
-  "description": "模拟 iPhone 通知/来电：按固件通知文件格式写入 /media/flash/userdata/zlink/zlink-notify.log，Qt 皮肤 1 秒内弹全局 toast（微信/QQ/铃铛图标）。",
+  "description": "模拟 iPhone 通知/来电：固件带 zancsd 时写 /tmp/ae5i-ancs.events（ANCS mock 回调 → zancsd → zlink-notify.log），旧固件直接写 zlink-notify.log；Qt 皮肤 1 秒内弹全局 toast（微信/QQ/铃铛图标）。",
   "triggers": [
     { "id": "notify", "label": "模拟通知", "arg": "微信: 新消息" },
     { "id": "call", "label": "模拟来电", "arg": "138****0000" },

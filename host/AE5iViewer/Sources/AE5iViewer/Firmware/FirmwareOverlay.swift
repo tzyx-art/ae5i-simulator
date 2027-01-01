@@ -332,6 +332,12 @@ final class FirmwareOverlayBuilder {
         if fm.fileExists(atPath: runtimeCfcpProbe.path) {
             addFileOverride(runtimeCfcpProbe, guestPath: "tmp/sp/usr/local/bin/cfcp_probe", manifest: &manifest)
         }
+        // 模拟器专用 libbt-ipc ANCS 假栈：固件 zancsd 存在时优先 dlopen 它（真机无此文件则走真库）。
+        // 不替换真正的 libbt-ipc.so，避免影响 bluetooth_server 等原厂进程。
+        let runtimeAncsMock = runtimeDir.appendingPathComponent("usr/local/lib/libbt-ipc-ancs-mock.so")
+        if fm.fileExists(atPath: runtimeAncsMock.path) {
+            addFileOverride(runtimeAncsMock, guestPath: "tmp/sp/usr/local/lib/libbt-ipc-ancs-mock.so", manifest: &manifest)
+        }
         // 7. 开机动画使用固件自带 bootanim.zpk（若存在）
         if let boot = manifest["tmp/sp/application/assets/bootanim.zpk"] {
             ensureParents("tmp/sp/bootanim.zpk", in: &manifest)

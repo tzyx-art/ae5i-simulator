@@ -4,9 +4,9 @@
 # 可选环境变量：
 #   AE5I_APP        模拟器可执行文件路径（默认优先用本仓库 dist/AE5i 模拟器.app，其次 /Applications）
 #   AE5I_SIM_RUNTIME_DIR  guest 运行时目录（默认 build/guest/rootfs）
-#   FW_STOCK / FW_V025 / FW_POISON  固件路径覆盖
+#   FW_STOCK / FW_V025 / FW_V026 / FW_POISON  固件路径覆盖
 #   SKIP_POISON=1   跳过毒包用例（约 60s）
-#   SKIP_GUEST_PROBE=1  跳过 v0.25 用例后的 guest 内 getprop/setprop 探针
+#   SKIP_GUEST_PROBE=1  跳过 v0.25/v0.26 用例后的 guest 内探针（getprop / cfcp / ancs）
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DIST_APP="$ROOT/dist/AE5i 模拟器.app/Contents/MacOS/AE5iViewer"
@@ -18,6 +18,7 @@ RUNTIME="${AE5I_SIM_RUNTIME_DIR:-$ROOT/build/guest/rootfs}"
 ZLINK="${ZLINK_OS_DIR:-$ROOT/../zlink-os}"
 FW_STOCK="${FW_STOCK:-$ZLINK/GEMINI_PACK_SW.1.01.15.BIN}"
 FW_V025="${FW_V025:-$ZLINK/artifacts/firmware/zlink_ui_v0.25.BIN}"
+FW_V026="${FW_V026:-$ZLINK/artifacts/firmware/zlink_ui_v0.26.BIN}"
 FW_POISON="${FW_POISON:-$ZLINK/artifacts/firmware/zlink_ui_enabled_test.BIN}"
 CONSOLE=/tmp/ae5i-console.log
 OUT="${OUT_DIR:-/tmp/ae5i-regression}"
@@ -72,7 +73,7 @@ run_case() {
   if grep -qE "rc exec .* failed" "$log" 2>/dev/null; then
     echo "  FAIL $name: rc exec failed in console: $(grep -m1 -E 'rc exec .* failed' "$log" | cut -c1-120)"; ok=0; FAIL=1
   fi
-  if [ "$name" = "v025" ] && grep -q "/usr/local/lib/RG450\|VERSION IS RG450" "$log" 2>/dev/null; then
+  if { [ "$name" = "v025" ] || [ "$name" = "v026" ]; } && grep -q "/usr/local/lib/RG450\|VERSION IS RG450" "$log" 2>/dev/null; then
     echo "  FAIL $name: WiFi/BT chip branch fell back to RG450 (expected BW2231 from NVM fixture)"; ok=0; FAIL=1
   fi
   if [ "$name" = "v025" ] && [ "${SKIP_GUEST_PROBE:-0}" != "1" ] && [ "$ok" = 1 ]; then
@@ -104,6 +105,15 @@ run_case() {
       fi
     done
   fi
+  if [ "$name" = "v026" ] && [ "${SKIP_GUEST_PROBE:-0}" != "1" ] && [ "$ok" = 1 ]; then
+    # v0.26 ANCS 端到端：事件文件 → mock libbt-ipc-ancs-mock.so → zancsd 回调解析 →
+    # zlink-notify.log → Qt 皮肤 toast（经串口写 guest 文件并查三份日志）。
+    if ! python3 "$ROOT/tests/sim/ancs_probe.py"; then
+      echo "  FAIL v026: guest ancs probe failed"; ok=0; FAIL=1
+    else
+      echo "  PASS v026 guest ancs probe (events -> mock ANCS -> zancsd -> zlink-notify.log -> toast)"
+    fi
+  fi
   [ "$ok" = 1 ] && echo "  PASS $name (${waited}s)"
   kill -9 "$app_pid" 2>/dev/null || true
 }
@@ -111,6 +121,8 @@ run_case() {
 LATERC_MARKERS=("rc laterc: parse /usr/local/sdkinfo.rc" "rc laterc: parse /application/appinfo.rc" "PROJECT_CODE=AE5I")
 run_case stock "$FW_STOCK" 40 "property service ready" "first_frame ms=" "${LATERC_MARKERS[@]}"
 run_case v025 "$FW_V025" 40 "property service ready" "first_frame ms=" "started p2ptoolserver" "started nwserver" "nvm profile=cfmoto_8368_U_5_inch_cfg" "nvm default seeded: btlib.ini" "started bluetooth_server" "/usr/local/lib/BW2231" "${LATERC_MARKERS[@]}"
+# v0.26：新增 zancsd（ANCS 订阅）由 sdk-boot 拉起；探针再验证 ANCS 回调→通知文件→toast 全链路
+run_case v026 "$FW_V026" 40 "property service ready" "first_frame ms=" "started zancsd" "started nwserver" "nvm default seeded: btlib.ini" "started bluetooth_server" "/usr/local/lib/BW2231" "${LATERC_MARKERS[@]}"
 # synthetic init.rc：验证启动阶段 trigger 顺序与去重（经 AE5I_SIM_PLATFORM_DIR 以 platform 树覆盖 /init.rc）
 # 预期：late-init 内 trigger early-boot/boot 已执行 → qinit 外部序列跳过（各一条 skipped），
 #       固件运行期属性动作再 trigger boot 仍执行一次 → rc trigger boot 共 2 次。

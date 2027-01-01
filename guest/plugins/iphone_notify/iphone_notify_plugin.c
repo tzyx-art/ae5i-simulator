@@ -4,12 +4,18 @@
  *   - 通知文件 /media/flash/userdata/zlink/zlink-notify.log，每行 "<icon>\t<title>\t<body>\n"；
  *   - icon 资产名：notify_wechat（微信）/ notify_qq（QQ）/ notify_bell（其它）；
  *   - Qt 皮肤每秒增量轮询该文件，对所有界面弹全局 toast（最多 3 条堆叠，4.5s 消失）。
- * 模拟器环境没有蓝牙栈/ANCS 订阅，因此插件直接按同一格式追加行即可触发固件 UI；
+ *
+ * 两条注入通道（按固件版本自动选择）：
+ *   1) 固件带 zancsd（/usr/local/bin/zancsd 存在，新版本固件）：
+ *      写 /tmp/ae5i-ancs.events 事件行 "notify\t<app_id>\t<title>\t<body>"，
+ *      模拟器注入的 libbt-ipc-ancs-mock.so 把它变成 ANCS 回调 → zancsd 解析/映射/写
+ *      zlink-notify.log → Qt toast，链路与真机一致（只有上游 iPhone/BLE 是模拟的）。
+ *   2) 无 zancsd 的旧固件：沿用直写 zlink-notify.log 的老路径。
  * 同时保留 phone.* 信号与 {state_dir}/phone_events.log 供遥测与回归观察。
  *
  * 触发器（见 manifest.json）：
- *   notify  通知：arg 形如 "微信: 新消息"（按文本识别图标，冒号拆标题/正文；无冒号则标题=通知）
- *   call    来电：arg 为号码，写铃铛图标 "来电" toast
+ *   notify  通知：arg 形如 "微信: 新消息"（按文本识别图标/App，冒号拆标题/正文；无冒号则标题=通知）
+ *   call    来电：arg 为号码，铃铛图标 "来电" toast
  *   hangup  清除/挂断：文件协议没有“撤回 toast”能力，仅清 phone.call_active 并记录
  */
 #define _GNU_SOURCE
@@ -25,6 +31,8 @@
 
 #define NOTIFY_FILE "/media/flash/userdata/zlink/zlink-notify.log"
 #define NOTIFY_DIR  "/media/flash/userdata/zlink"
+#define ANCS_EVENTS_FILE "/tmp/ae5i-ancs.events" /* 与 mock 库 guest/mocks/bt_ipc_ancs_mock.c 约定 */
+#define ZANCSD_BIN "/usr/local/bin/zancsd"
 
 static const ae5i_sim_host_t *g_host;
 static int g_notify_count;
@@ -95,6 +103,56 @@ static int append_notify_line(const char *icon, const char *title, const char *b
     return rc;
 }
 
+/* 固件是否带 zancsd（新版本固件）：带则走 ANCS mock 通道，否则直写通知文件。 */
+static int zancsd_present(void) {
+    return access(ZANCSD_BIN, X_OK) == 0;
+}
+
+/* 按通知文本前缀映射 ANCS app_id（zancsd icon_for_app 按 app_id 选图标）；空串=铃铛。 */
+static const char *app_id_for_text(const char *text) {
+    if (!text) return "";
+    if (strstr(text, "微信") || strstr(text, "wechat") || strstr(text, "WeChat") ||
+        strstr(text, "com.tencent.xin")) return "com.tencent.xin";
+    if (strstr(text, "QQ") || strstr(text, "qq") || strstr(text, "com.tencent.mqq")) return "com.tencent.mqq";
+    return "";
+}
+
+/* 写一行 ANCS 事件到 /tmp/ae5i-ancs.events：mock 假栈轮询读取后按真实回调协议
+ * （event 13 ancs_dataind，ancs_ind_data_t）交给 zancsd。整行一次 write 保证不撕裂。 */
+static int append_ancs_event(const char *app_id, const char *title, const char *body) {
+    if (!g_host) return -1;
+    char t[128], b[384], line[640];
+    size_t tl = title ? strlen(title) : 0;
+    if (tl >= sizeof t) tl = sizeof t - 1;
+    if (tl) memcpy(t, title, tl);
+    t[tl] = 0;
+    size_t bl = body ? strlen(body) : 0;
+    if (bl >= sizeof b) bl = sizeof b - 1;
+    if (bl) memcpy(b, body, bl);
+    b[bl] = 0;
+    sanitize_field(t);
+    sanitize_field(b);
+    int n = snprintf(line, sizeof line, "notify\t%s\t%s\t%s\n",
+                     app_id ? app_id : "", t, b);
+    if (n <= 0) return -1;
+    size_t len = (size_t)n;
+    if (len >= sizeof line) len = sizeof line - 1;
+    long fd = syscall(SYS_openat, AT_FDCWD, ANCS_EVENTS_FILE,
+                      O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) {
+        sim_log(g_host, "iphone_notify", "open %s failed: errno=%d",
+                ANCS_EVENTS_FILE, (int)errno);
+        return -1;
+    }
+    long w = syscall(SYS_write, (int)fd, line, len);
+    syscall(SYS_close, (int)fd);
+    if (w < 0 || (size_t)w != len) {
+        sim_log(g_host, "iphone_notify", "write %s failed: errno=%d", ANCS_EVENTS_FILE, (int)errno);
+        return -1;
+    }
+    return 0;
+}
+
 /* 按通知文本前缀猜图标（与 zancsd icon_for_app 的 app 映射对应：微信/QQ/其它铃铛）。 */
 static const char *icon_for_text(const char *text) {
     if (!text) return "notify_bell";
@@ -155,10 +213,19 @@ static int iphone_notify_on_trigger(const char *trigger, const char *arg) {
         g_last_event = 1;
         char title[128], body[384];
         split_title_body(arg ? arg : "", title, sizeof title, body, sizeof body);
-        const char *icon = icon_for_text(arg ? arg : "");
-        int wr = append_notify_line(icon, title, body);
-        sim_log(g_host, "iphone_notify", "notification #%d: %s (icon=%s zlink-notify.log=%s)",
-                g_notify_count, arg ? arg : "(empty)", icon, wr == 0 ? "ok" : "FAIL");
+        int wr;
+        if (zancsd_present()) {
+            const char *app_id = app_id_for_text(arg ? arg : "");
+            wr = append_ancs_event(app_id, title, body);
+            sim_log(g_host, "iphone_notify", "notification #%d: %s (via=ancs-mock app_id=%s events=%s)",
+                    g_notify_count, arg ? arg : "(empty)", app_id[0] ? app_id : "(bell)",
+                    wr == 0 ? "ok" : "FAIL");
+        } else {
+            const char *icon = icon_for_text(arg ? arg : "");
+            wr = append_notify_line(icon, title, body);
+            sim_log(g_host, "iphone_notify", "notification #%d: %s (via=file icon=%s zlink-notify.log=%s)",
+                    g_notify_count, arg ? arg : "(empty)", icon, wr == 0 ? "ok" : "FAIL");
+        }
     } else if (strcmp(trigger, "call") == 0) {
         g_call_active = 1;
         g_last_event = 2;
@@ -167,9 +234,17 @@ static int iphone_notify_on_trigger(const char *trigger, const char *arg) {
         if (bl >= sizeof body) bl = sizeof body - 1;
         if (bl) memcpy(body, arg, bl);
         body[bl] = 0;
-        int wr = append_notify_line("notify_bell", "来电", body[0] ? body : "未知号码");
-        sim_log(g_host, "iphone_notify", "incoming call: %s (zlink-notify.log=%s)",
-                arg ? arg : "(unknown)", wr == 0 ? "ok" : "FAIL");
+        const char *num = body[0] ? body : "未知号码";
+        int wr;
+        if (zancsd_present()) {
+            wr = append_ancs_event("", "来电", num);
+            sim_log(g_host, "iphone_notify", "incoming call: %s (via=ancs-mock events=%s)",
+                    arg ? arg : "(unknown)", wr == 0 ? "ok" : "FAIL");
+        } else {
+            wr = append_notify_line("notify_bell", "来电", num);
+            sim_log(g_host, "iphone_notify", "incoming call: %s (via=file zlink-notify.log=%s)",
+                    arg ? arg : "(unknown)", wr == 0 ? "ok" : "FAIL");
+        }
     } else if (strcmp(trigger, "hangup") == 0 || strcmp(trigger, "clear") == 0) {
         g_call_active = 0;
         g_last_event = 0;

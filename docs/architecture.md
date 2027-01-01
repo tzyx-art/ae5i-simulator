@@ -121,5 +121,5 @@ telemetry：每 200ms 将信号表写 /tmp/sp/telemetry.env；init simctl 变化
 仓库提供通用**触发器接口 + manifest 动态按钮**，不再为每个固件功能写死 Host UI：
 - 插件实现 `on_trigger(trigger, arg)`，把事件翻译成目标固件私有接口（Binder/AIDL/本地服务 socket/文件信号/蓝牙协议等）。
 - `manifest.json` 声明按钮标题、触发 id、默认参数；Host 自动在「插件触发器」卡片生成按钮并发送 `TRIGGER`。
-- 示例：`iphone_notify` 的模拟通知/来电/挂断。固件侧读取 `/media/flash/userdata/zlink/zlink-notify.log`（每行 `icon\ttitle\tbody`，图标 `notify_wechat/notify_qq/notify_bell`，Qt 皮肤每秒轮询弹 toast）；模拟器插件按同格式追加行——`notify` 参数形如 `微信: 新消息`（按文本识别图标、冒号拆标题/正文），`call` 写铃铛「来电」toast，`hangup` 仅清 `phone.call_active`（文件协议无撤回字段）。
+- 示例：`iphone_notify` 的模拟通知/来电/挂断。**固件带 zancsd（v0.26+）时走 ANCS 模拟通道**：插件写 `/tmp/ae5i-ancs.events`（`notify\t<app_id>\t<title>\t<body>`）→ 模拟器注入的 `libbt-ipc-ancs-mock.so`（`/usr/local/lib/libbt-ipc-ancs-mock.so`）按原厂 `libbt-ipc` 回调协议（event 9/11/13/12，`ancs_ind_data_t` 0x594 字节）回调 zancsd → zancsd 解析 app_id/title/body 写 `/media/flash/userdata/zlink/zlink-notify.log`（`icon\ttitle\tbody`，图标 `notify_wechat/notify_qq/notify_bell`）→ Qt 皮肤每秒轮询弹 toast。没有 zancsd 的旧固件退回插件直写 `zlink-notify.log`。`notify` 参数形如 `微信: 新消息`（按文本识别 app/图标、冒号拆标题/正文），`call` 发铃铛「来电」，`hangup` 仅清 `phone.call_active`（文件协议无撤回字段）。mock 库只服务 zancsd，不替换真正的 `libbt-ipc.so`（`bluetooth_server` 等照旧加载真库）。
 - CarPlay 具体协议桥接（AirPlay/MFi/Binder/蓝牙 PBAP/MAP 等）尚无固件接口定义，仓库保留 `init` 的 `qcarplay=1` 钩子作为后续接入点；接入时按上述方式新增触发器插件即可，不需要改 Host。

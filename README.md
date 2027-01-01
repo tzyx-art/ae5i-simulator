@@ -30,7 +30,7 @@
   - `tpms`：胎压/胎温/状态；默认值写在配置文件，不用面板开关。
   - `switches`：档位、模式、远近光、转向灯、双闪、Ready 等开关量。
   - `telemetry`：把信号表周期快照到 `{state_dir}/telemetry.env`，经串口推给 Host。
-  - `iphone_notify`：带 `manifest.json` 的触发器（模拟通知/来电/挂断）；按固件约定向 `/media/flash/userdata/zlink/zlink-notify.log` 追加 `icon\ttitle\tbody` 行（微信/QQ/铃铛图标），固件 Qt 皮肤 1 秒内弹出全局 toast。
+  - `iphone_notify`：带 `manifest.json` 的触发器（模拟通知/来电/挂断）。固件带 zancsd（v0.26+）时写 `/tmp/ae5i-ancs.events`，由模拟器注入的 `libbt-ipc-ancs-mock.so` 按原厂 ANCS 回调协议喂给 zancsd，再由 zancsd 写 `/media/flash/userdata/zlink/zlink-notify.log` 给 Qt 皮肤弹 toast；旧固件退回直写该通知文件。
   - `keyinject`：把 Host 串口 `KEY` 命令注入 OEM QKey 事件。
 - **纯固件运行（无启动模式切换）**：始终原样运行所选固件并保留原厂 CFCP 行为（`qcfcpsim=1`），固件自身缺陷会自然复现；面板上的按键/油门/刹车/灯光/巡航/档位只是修改物理插件（switches / hall / controller / battery 等）的值，再由 MCU/CFCP 链路回给固件，等价于真实车把与外设输入。
 - **Liquid Glass Host UI（macOS 26 系统组件 + 旧系统渐变毛玻璃回退）**：多彩夜景氛围背景 + `NSGlassEffectView` 玻璃卡片；顶部「仪表 / 控制器 / 电池」三个页签：仪表页显示 1024×600 固件实时画面；控制器页左侧 5 个参数滑块（最高车速 25–500 km/h、转速 300–6000 rpm、相/母线电流 5–5000 A、工作电压 36–96 V）+ 右侧 2×4 实时遥测；电池页左侧化学体系/额定电压/容量/SOC/续航/温度/内阻 + 右侧 2×3 实时遥测。

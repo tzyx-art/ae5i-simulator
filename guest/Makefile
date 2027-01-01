@@ -29,6 +29,8 @@ PLUGIN_DIR := $(OUT)/usr/local/lib/ae5i-sim/plugins
 INIT_BIN := $(OUT)/init
 # CFCP 驱动语义诊断/回归探针（动态链接目标 glibc，测试时 LD_PRELOAD 核心库走 cfcp 插件）
 PROBE_BIN := $(OUT)/usr/local/bin/cfcp_probe
+# 模拟器专用 libbt-ipc ANCS 假栈：zancsd 在模拟器固件里优先 dlopen 它（真机无此文件用真库）
+ANCS_MOCK_SO := $(OUT)/usr/local/lib/libbt-ipc-ancs-mock.so
 
 # 解耦的硬件域插件：每个 .so 独立模拟真实硬件/传感器/协议桥，可单独增删。
 PLUGINS := cfcp switches hall controller battery thermals abs_tcs tpms telemetry iphone_notify keyinject
@@ -39,7 +41,7 @@ MANIFESTS := $(wildcard plugins/*/manifest.json)
 
 all: guest
 
-guest: $(INIT_BIN) $(CORE_SO) $(OTA_HOOK_SO) $(PROBE_BIN) $(PLUGIN_SOS) manifests
+guest: $(INIT_BIN) $(CORE_SO) $(OTA_HOOK_SO) $(PROBE_BIN) $(ANCS_MOCK_SO) $(PLUGIN_SOS) manifests
 
 $(BUILD):
 	mkdir -p $(BUILD)/obj
@@ -93,6 +95,15 @@ $(PROBE_BIN): $(BUILD)/obj/cfcp_probe.o | $(OUT)/usr/local/bin
 # 模板插件：不默认装进镜像，用于演示设备插件 ABI。
 EXAMPLE_SO := $(BUILD)/example/libae5i_sim_example_sensor.so
 example: $(EXAMPLE_SO)
+
+# libbt-ipc ANCS 假栈：只导出 zancsd 需要的 regGattCallback/AncsStart/AncsStop/AncsDisconnect，
+# 后台线程读 /tmp/ae5i-ancs.events 并按原厂回调签名分发（详见 mocks/bt_ipc_ancs_mock.c）。
+$(BUILD)/obj/bt_ipc_ancs_mock.o: mocks/bt_ipc_ancs_mock.c | $(BUILD)
+	$(CC) $(CFLAGS) -pthread -c $< -o $@
+
+$(ANCS_MOCK_SO): $(BUILD)/obj/bt_ipc_ancs_mock.o | $(OUT)/usr/local/lib
+	$(LD) -shared -z defs -s -soname libbt-ipc-ancs-mock.so -o $@ \
+	  $(CRTBEGIN) $< $(CRTEND) $(SYS_LIBS)
 
 $(BUILD)/obj/example_sensor.o: examples/example_sensor.c include/ae5i_sim_plugin.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
