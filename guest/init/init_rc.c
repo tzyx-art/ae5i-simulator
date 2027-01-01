@@ -15,6 +15,41 @@ void rc_init_config(rc_config_t *cfg) {
     }
 }
 
+void rc_config_free(rc_config_t *cfg) {
+    if (!cfg) return;
+    for (int i = 0; i < cfg->nactions && i < RC_MAX_ACTIONS; ++i) {
+        free(cfg->actions[i].cmds);
+        cfg->actions[i].cmds = NULL;
+    }
+    memset(cfg, 0, sizeof(*cfg));
+    for (int i = 0; i < RC_MAX_SERVICES; ++i) cfg->services[i].pid = -1;
+}
+
+static void note_overflow(rc_config_t *cfg, const char *what, const char *detail);
+
+/* 给 action 追加一条命令：容量不足时按 8→16→…→RC_MAX_CMDS 倍增（realloc 失败按溢出告警）。 */
+static rc_cmd_t *action_append_cmd(rc_config_t *cfg, rc_action_t *a) {
+    if (a->ncmds >= RC_MAX_CMDS) {
+        note_overflow(cfg, "cmd", a->name);
+        return NULL;
+    }
+    if (a->ncmds >= a->cap) {
+        int ncap = a->cap > 0 ? a->cap * 2 : 8;
+        if (ncap > RC_MAX_CMDS) ncap = RC_MAX_CMDS;
+        rc_cmd_t *nb = realloc(a->cmds, (size_t)ncap * sizeof(*nb));
+        if (!nb) {
+            note_overflow(cfg, "cmd(alloc)", a->name);
+            return NULL;
+        }
+        a->cmds = nb;
+        a->cap = ncap;
+    }
+    rc_cmd_t *cmd = &a->cmds[a->ncmds++];
+    cmd->verb[0] = '\0';
+    cmd->argc = 0;
+    return cmd;
+}
+
 static void note_overflow(rc_config_t *cfg, const char *what, const char *detail) {
     cfg->overflow++;
     if (cfg->first_overflow[0] == '\0') {
@@ -160,6 +195,10 @@ static rc_action_t *get_or_create_action(rc_config_t *cfg, rc_action_kind_t kind
     a->kind = kind;
     snprintf(a->name, sizeof(a->name), "%s", name);
     snprintf(a->prop_val, sizeof(a->prop_val), "%s", prop_val ? prop_val : "");
+    a->cmds = NULL;
+    a->ncmds = 0;
+    a->cap = 0;
+    a->fired = 0;
     return a;
 }
 
@@ -316,15 +355,12 @@ int rc_parse_text(rc_config_t *cfg, const char *text, const char *source_name, i
                 mark_unsupported(cur_svc, toks[0]);
             }
         } else if (sec == SEC_ACTION && cur_act) {
-            if (cur_act->ncmds < RC_MAX_CMDS) {
-                rc_cmd_t *cmd = &cur_act->cmds[cur_act->ncmds++];
+            rc_cmd_t *cmd = action_append_cmd(cfg, cur_act);
+            if (cmd) {
                 snprintf(cmd->verb, sizeof(cmd->verb), "%s", toks[0]);
-                cmd->argc = 0;
                 for (int i = 1; i < nt && cmd->argc < RC_MAX_ARGS; ++i) {
                     snprintf(cmd->args[cmd->argc++], sizeof(cmd->args[0]), "%s", toks[i]);
                 }
-            } else {
-                note_overflow(cfg, "cmd", cur_act->name);
             }
         } else if (sec == SEC_ACTION && !cur_act) {
             note_overflow(cfg, "action-cmd(no action)", toks[0]);

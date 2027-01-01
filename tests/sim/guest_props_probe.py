@@ -61,11 +61,18 @@ def main() -> int:
         f"{SET} ro.start.Launcher 9",
         f"echo PROBE_RO=$({GET} ro.start.Launcher)",
         f"{SET} ctl.stop nwserver",
-        "sleep 0.5",
+        # 轮询等待状态收敛（固定 sleep 0.5s 在随机时机不够：nwserver 重拉约 1s 才 running）
+        f"i=0; while [ \"$({GET} init.svc.nwserver)\" != stopped ] && [ $i -lt 20 ]; do sleep 0.2; i=$((i+1)); done",
         f"echo PROBE_NW_STOP=$({GET} init.svc.nwserver)",
         f"{SET} ctl.start nwserver",
-        "sleep 0.5",
+        f"i=0; while [ \"$({GET} init.svc.nwserver)\" != running ] && [ $i -lt 25 ]; do sleep 0.2; i=$((i+1)); done",
         f"echo PROBE_NW_START=$({GET} init.svc.nwserver)",
+        # Launcher 进程环境直达检查：sdk_laterc/app_laterc 的 export 必须真的进了 service 环境
+        # （不只靠 init 日志里的 applied 行）；/proc/<pid>/environ 是固件子进程实际看到的值。
+        "LP=$(pidof Launcher)",
+        "echo PROBE_ENV_PROJECT=$(tr '\\0' '\\n' < /proc/$LP/environ | grep -c '^SP_CONFIG_MODEL_GEMINI_PROJECT_CODE=AE5I$')",
+        "echo PROBE_ENV_SDK=$(tr '\\0' '\\n' < /proc/$LP/environ | grep -c '^SP_CONFIG_MODEL_SDK_PUBLISH_VERSION=22\\.0\\.1\\.0\\.0\\.0\\.1\\.0$')",
+        "echo PROBE_ENV_CFG=$(tr '\\0' '\\n' < /proc/$LP/environ | grep -c '^SP_CONFIG_MODEL_PLATFORM_CFG=cfmoto_8368_U_5_inch_cfg$')",
         "echo PROBE_END",
     ])
     s.sendall(script.encode() + b"\r")
@@ -79,6 +86,9 @@ def main() -> int:
         "PROBE_RO": "1",          # ro.* 只写一次：setprop 请求被拒，值保持 1
         "PROBE_NW_STOP": "stopped",
         "PROBE_NW_START": "running",
+        "PROBE_ENV_PROJECT": "1",  # Launcher /proc/<pid>/environ 含 sdk_laterc export 的 PROJECT_CODE
+        "PROBE_ENV_SDK": "1",
+        "PROBE_ENV_CFG": "1",
     }
     ok = True
     for k, want in expect.items():

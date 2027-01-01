@@ -68,6 +68,10 @@ run_case() {
   if grep -q "capacity overflow\|export overflow\|property service init failed\|init.rc missing" "$log" 2>/dev/null; then
     echo "  FAIL $name: unexpected warning/init failure in console"; ok=0; FAIL=1
   fi
+  # rc 的 exec 命令（走固件全局 env + PATH，不再因 execv 找不到 bare command 而失败）
+  if grep -qE "rc exec .* failed" "$log" 2>/dev/null; then
+    echo "  FAIL $name: rc exec failed in console: $(grep -m1 -E 'rc exec .* failed' "$log" | cut -c1-120)"; ok=0; FAIL=1
+  fi
   if [ "$name" = "v025" ] && [ "${SKIP_GUEST_PROBE:-0}" != "1" ] && [ "$ok" = 1 ]; then
     if ! python3 "$ROOT/tests/sim/guest_props_probe.py"; then
       echo "  FAIL v025: guest property probe failed"; ok=0; FAIL=1

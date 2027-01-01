@@ -38,6 +38,9 @@ extension AppDelegate {
     func resetForNewBoot() {
         streaming = false; shownEver = false; busy = false; previewActive = false
         previewLastIndex = -1; splashGrabbed = false; launcherDead = false
+        /* 上一轮（可能是毒固件）的 Launcher 崩溃统计不能带进新一轮开机 */
+        launcherExitCount = 0
+        launcherCrashLoop = false
         deadBanner?.isHidden = true
         loadingLabel?.isHidden = (tabControl?.selectedIndex ?? 0) != 0
         loadingLabel?.stringValue = "正在启动所选固件…\n正在等待固件用户态与首帧画面"

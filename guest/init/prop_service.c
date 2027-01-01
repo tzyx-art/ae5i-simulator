@@ -13,6 +13,7 @@
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 static void plog(const char *fmt, ...) {
@@ -125,6 +126,7 @@ int prop_service_init(prop_service_t *ps, const char *area_path, const char *soc
     if (!ps || !area_path || !socket_path) return -1;
     memset(ps, 0, sizeof *ps);
     ps->listen_fd = -1;
+    for (int i = 0; i < PROP_MAX_CLIENTS; ++i) ps->clients[i].fd = -1;
     ps->ctl = ctl;
     ps->changed = changed;
     ps->ud = ud;
@@ -199,8 +201,9 @@ int prop_service_set(prop_service_t *ps, const char *name, const char *value, in
     char old[PROP_VALUE_MAX];
     int exists = (prop_area_get(&ps->area, name, old, sizeof old) == 0);
 
-    /* ro.*：首次写入后不可改（同值幂等） */
-    if (strncmp(name, "ro.", 3) == 0 && exists && old[0] != '\0') {
+    /* ro.*：首次写入后不可改（同值幂等）。原厂语义是“属性已存在即只读”，与值是否为空无关
+     * （先设 ro.foo= 空值后续同样不能再改）。 */
+    if (strncmp(name, "ro.", 3) == 0 && exists) {
         if (strcmp(old, value) == 0) return 0;
         ps->rejects++;
         snprintf(ps->last_reject, sizeof ps->last_reject, "%s (ro property already set)", name);
@@ -293,53 +296,97 @@ static int accept_cloexec(int lfd) {
 #endif
 }
 
-static void handle_client(prop_service_t *ps, int fd) {
-    struct timeval tv;
-    tv.tv_sec = 0;
-    tv.tv_usec = 500000;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+static long long mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
-    struct prop_msg msg;
-    memset(&msg, 0, sizeof msg);
-    size_t got = 0;
-    char *dst = (char *)&msg;
-    while (got < sizeof msg) {
-        ssize_t n = read(fd, dst + got, sizeof msg - got);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            break;
+static void close_client_slot(prop_service_t *ps, int idx) {
+    prop_client_t *c = &ps->clients[idx];
+    if (c->fd >= 0) close(c->fd);
+    c->fd = -1;
+    c->got = 0;
+}
+
+/* 读一个客户端槽里当前可读的数据（非阻塞）；凑满 196B 就处理并回 "ok" 后关闭。
+ * 返回本次完成的请求数；半包留到下一轮，超时由调用方按绝对截止时间清理。 */
+static int drain_client_slot(prop_service_t *ps, int idx) {
+    prop_client_t *c = &ps->clients[idx];
+    if (c->fd < 0) return 0;
+    for (;;) {
+        ssize_t n = read(c->fd, c->buf + c->got, sizeof(c->buf) - c->got);
+        if (n > 0) {
+            c->got += (size_t)n;
+            if (c->got == sizeof(c->buf)) {
+                struct prop_msg msg;
+                memcpy(&msg, c->buf, sizeof msg);
+                msg.name[PROP_NAME_MAX - 1] = '\0';
+                msg.value[PROP_VALUE_MAX - 1] = '\0';
+                if (msg.cmd == PROP_MSG_SETPROP) {
+                    ps->sock_msgs++;
+                    (void)prop_service_set(ps, msg.name, msg.value, 1);
+                } else {
+                    plog("bad prop_msg cmd=%u", msg.cmd);
+                }
+                /* __system_property_set send 后 poll(250ms) 等回包即认为成功；回 "ok" 让它立刻返回 */
+                const char ok[2] = { 'o', 'k' };
+                if (write(c->fd, ok, 2) < 0) {}
+                close_client_slot(ps, idx);
+                return 1;
+            }
+            continue;
         }
-        if (n == 0) break;
-        got += (size_t)n;
-    }
-    if (got == sizeof msg && msg.cmd == PROP_MSG_SETPROP) {
-        msg.name[PROP_NAME_MAX - 1] = '\0';
-        msg.value[PROP_VALUE_MAX - 1] = '\0';
-        ps->sock_msgs++;
-        int r = prop_service_set(ps, msg.name, msg.value, 1);
-        if (r != 0 && r != -3 && r != -1) {
-            /* 具体原因已在 set 内记录，这里只补 socket 维度 */
+        if (n == 0) {
+            if (c->got > 0) plog("bad prop_msg len=%zu (eof)", c->got);
+            close_client_slot(ps, idx);
+            return 0;
         }
-    } else if (got > 0) {
-        plog("bad prop_msg len=%zu cmd=%u", got, got >= 4 ? msg.cmd : 0);
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        plog("prop client read error: %s", strerror(errno));
+        close_client_slot(ps, idx);
+        return 0;
     }
-    /* 固件 __system_property_set 在 send 成功后 poll(250ms) 等待回包即认为成功；回 "ok" 让 poll 立刻返回 */
-    const char ok[2] = { 'o', 'k' };
-    if (write(fd, ok, 2) < 0) {}
-    close(fd);
+    if (mono_ms() >= c->deadline_ms) {
+        plog("prop client timeout (got=%zu of %zu), dropped", c->got, sizeof(c->buf));
+        close_client_slot(ps, idx);
+    }
+    return 0;
+}
+
+static int free_client_slot(prop_service_t *ps) {
+    for (int i = 0; i < PROP_MAX_CLIENTS; ++i) {
+        if (ps->clients[i].fd < 0) return i;
+    }
+    return -1;
 }
 
 int prop_service_poll(prop_service_t *ps) {
     if (!ps || !ps->ready || ps->listen_fd < 0) return 0;
     int handled = 0;
+    /* 先处理已接入的客户端（读当前可读数据 + 绝对截止时间清理） */
+    for (int i = 0; i < PROP_MAX_CLIENTS; ++i) handled += drain_client_slot(ps, i);
+    /* 再接入排队的新连接，每轮最多 32 个；槽满则立刻关闭（不阻塞、不丢已有半包状态） */
     for (int i = 0; i < 32; ++i) {
         int cfd = accept_cloexec(ps->listen_fd);
         if (cfd < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        handle_client(ps, cfd);
-        handled++;
+        int slot = free_client_slot(ps);
+        if (slot < 0) {
+            plog("prop client rejected: all %d slots busy", PROP_MAX_CLIENTS);
+            close(cfd);
+            continue;
+        }
+        int fl = fcntl(cfd, F_GETFL, 0);
+        if (fl >= 0) fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+        prop_client_t *c = &ps->clients[slot];
+        c->fd = cfd;
+        c->got = 0;
+        c->deadline_ms = mono_ms() + PROP_CLIENT_TIMEOUT_MS;
+        handled += drain_client_slot(ps, slot);
     }
     return handled;
 }
@@ -353,9 +400,13 @@ int prop_service_foreach(prop_service_t *ps, int (*cb)(const char *name, const c
 
 void prop_service_close(prop_service_t *ps) {
     if (!ps) return;
+    for (int i = 0; i < PROP_MAX_CLIENTS; ++i) {
+        if (ps->clients[i].fd >= 0) close(ps->clients[i].fd);
+    }
     if (ps->listen_fd >= 0) close(ps->listen_fd);
     if (ps->socket_path[0]) unlink(ps->socket_path);
     prop_area_close(&ps->area);
     memset(ps, 0, sizeof *ps);
     ps->listen_fd = -1;
+    for (int i = 0; i < PROP_MAX_CLIENTS; ++i) ps->clients[i].fd = -1;
 }

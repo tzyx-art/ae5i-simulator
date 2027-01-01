@@ -161,11 +161,59 @@ static void test_exports_capacity(void) {
     assert(strcmp(rc_get_export(&cfg2, "LATERC"), "/usr/local/sdkinfo.rc") == 0);
 }
 
+/* action 命令数组按需堆增长（8 起步翻倍），多于 8 条/超 96 条封顶的行为与内存占用 */
+static void test_action_cmd_growth(void) {
+    static rc_config_t cfg;
+    rc_init_config(&cfg);
+    /* 63 条命令：跨越 8→16→32→64 扩容点 */
+    char *buf = malloc(200000);
+    assert(buf);
+    size_t off = 0;
+    off += (size_t)snprintf(buf + off, 200000 - off, "on big-trigger\n");
+    for (int i = 0; i < 63; ++i) {
+        off += (size_t)snprintf(buf + off, 200000 - off, "    setprop k%d v%d\n", i, i);
+    }
+    assert(rc_parse_text(&cfg, buf, "growth", 0) == 0);
+    assert(cfg.nactions == 1);
+    rc_action_t *a = &cfg.actions[0];
+    assert(a->ncmds == 63 && a->cap == 64);
+    for (int i = 0; i < 63; ++i) {
+        char k[16], val[16];
+        snprintf(k, sizeof k, "k%d", i);
+        snprintf(val, sizeof val, "v%d", i);
+        assert(strcmp(a->cmds[i].verb, "setprop") == 0);
+        assert(strcmp(a->cmds[i].args[0], k) == 0);
+        assert(strcmp(a->cmds[i].args[1], val) == 0);
+    }
+    /* 继续超过 RC_MAX_CMDS → 记录溢出而非越界 */
+    off = 0;
+    off += (size_t)snprintf(buf + off, 200000 - off, "on huge-trigger\n");
+    for (int i = 0; i < RC_MAX_CMDS + 10; ++i) {
+        off += (size_t)snprintf(buf + off, 200000 - off, "    setprop h%d 1\n", i);
+    }
+    assert(rc_parse_text(&cfg, buf, "growth2", 0) == 0);
+    rc_action_t *h = NULL;
+    for (int i = 0; i < cfg.nactions; ++i) {
+        if (strcmp(cfg.actions[i].name, "huge-trigger") == 0) h = &cfg.actions[i];
+    }
+    assert(h && h->ncmds == RC_MAX_CMDS && h->cap == RC_MAX_CMDS);
+    assert(cfg.overflow > 0);
+    free(buf);
+    rc_config_free(&cfg);
+    /* 配置常驻静态段应远小于旧实现（旧 actions[64].cmds[96][2KB] ≈ 12.6MB） */
+    rc_config_t *one = calloc(1, sizeof(*one));
+    assert(one);
+    printf("test_init_rc: sizeof(rc_config_t)=%zu bytes\n", sizeof(*one));
+    assert(sizeof(*one) < 1200 * 1024);
+    free(one);
+}
+
 int main(void) {
     test_sample();
     test_overflow();
     test_laterc();
     test_exports_capacity();
+    test_action_cmd_growth();
     printf("test_init_rc: OK\n");
     return 0;
 }

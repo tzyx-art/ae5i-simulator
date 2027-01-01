@@ -21,9 +21,22 @@
 typedef int (*prop_ctl_fn)(void *ud, const char *action, const char *service);
 typedef void (*prop_changed_fn)(void *ud, const char *name, const char *value);
 
+/* 属性 socket 客户端槽：accept 后非阻塞读 196B prop_msg；半包/沉默客户端最多占一个槽
+ * PROP_CLIENT_TIMEOUT_MS 毫秒就被丢弃，不会阻塞 init 主循环（原实现同步 read + 500ms 超时，
+ * 慢速滴流可把主循环拖住几十秒）。 */
+#define PROP_MAX_CLIENTS       4
+#define PROP_CLIENT_TIMEOUT_MS 200
+typedef struct {
+    int fd;                                /* -1 = 空闲槽 */
+    unsigned char buf[sizeof(struct prop_msg)];
+    size_t got;
+    long long deadline_ms;                 /* 绝对截止时间（CLOCK_MONOTONIC 毫秒） */
+} prop_client_t;
+
 typedef struct prop_service {
     prop_area_t area;
     int listen_fd;
+    prop_client_t clients[PROP_MAX_CLIENTS];
     char area_path[128];
     char socket_path[128];
     char persist_path[256];
@@ -49,7 +62,8 @@ int prop_service_load_persist(prop_service_t *ps);
  * 返回 0 成功（或同值幂等），-1 非法/被拒，-2 属性区空间不足，-3 ro 只读。 */
 int prop_service_set(prop_service_t *ps, const char *name, const char *value, int notify);
 int prop_service_get(prop_service_t *ps, const char *name, char *out, size_t cap);
-/* 非阻塞处理已排队的 socket 请求（每轮最多 32 条），返回处理条数。 */
+/* 非阻塞处理已接入的客户端与排队的 socket 请求（每轮最多 accept 32 个），返回完成的请求条数。
+ * 只读当前可读数据，绝不阻塞等待客户端补齐 196 字节。 */
 int prop_service_poll(prop_service_t *ps);
 int prop_service_fd(const prop_service_t *ps);
 int prop_service_foreach(prop_service_t *ps, int (*cb)(const char *name, const char *value, void *ud), void *ud);

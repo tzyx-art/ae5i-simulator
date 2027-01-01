@@ -817,8 +817,31 @@ static void rc_run_action_cmds(rc_action_t *act) {
     g_action_depth--;
 }
 
+/* 标准启动阶段（boot trigger）只执行一次：避免固件在 late-init 里 trigger early-boot/boot 后
+ * 模拟器的标准序列再触发一遍导致命令跑两遍（重复 start / 重复写文件）。
+ * 只对启动阶段去重；运行期由属性动作等发起的普通 trigger 仍按 Android 语义可重复触发。 */
+static const char *const k_boot_phase_triggers[] = { "early-init", "init", "late-init", "early-boot", "boot", NULL };
+static int g_boot_phase_fired[5];
+
+static int boot_phase_index(const char *name) {
+    for (int i = 0; k_boot_phase_triggers[i]; ++i) {
+        if (strcmp(k_boot_phase_triggers[i], name) == 0) return i;
+    }
+    return -1;
+}
+
 static void rc_exec_trigger(const char *trigger_name) {
     if (!trigger_name || !*trigger_name) return;
+    int bpi = boot_phase_index(trigger_name);
+    if (bpi >= 0) {
+        if (g_boot_phase_fired[bpi]) {
+            char sm[160];
+            snprintf(sm, sizeof sm, "[qinit] rc trigger %s skipped (already fired)\n", trigger_name);
+            logmsg(sm);
+            return;
+        }
+        g_boot_phase_fired[bpi] = 1;
+    }
     if (strcmp(trigger_name, "sdk_laterc") == 0 || strcmp(trigger_name, "app_laterc") == 0) {
         /* LATERC 文件本身是标准 rc 语法（on sdk_laterc / on app_laterc + export）；交给同一解析器，
          * 随后按 trigger 正常执行，不再用单独的行解析器。 */
@@ -1812,10 +1835,15 @@ static int rc_has_trigger(const char *name) {
     return 0;
 }
 
-/* 标准 Android 启动序列里 late-init/boot 在 init 之后触发；本固件自定义 init 在 early-boot 里
- * trigger sdk-boot。若固件声明了标准触发块则一并执行，保证通用固件不丢启动阶段。 */
+/* 标准 Android 启动序列：early-init → init → late-init（其命令里通常 trigger early-boot/boot）
+ * → early-boot → boot。qinit 先补 late-init（若固件声明）；随后外部再触发 early-boot 与 boot，
+ * 已被 late-init 触发过的阶段由 rc_exec_trigger 的已触发名单跳过，不会重复执行。
+ * 本固件自定义 init 在 early-boot 里 trigger sdk-boot 等，不受影响。 */
 static void rc_fire_standard_boot_triggers(void) {
     if (rc_has_trigger("late-init")) rc_exec_trigger("late-init");
+}
+
+static void rc_fire_boot_trigger(void) {
     if (rc_has_trigger("boot")) rc_exec_trigger("boot");
 }
 
@@ -1930,8 +1958,9 @@ int main(void) {
             logmsg("[qinit] executing /init.rc (early)\n");
             rc_exec_trigger("early-init");
             rc_exec_trigger("init");
+            rc_fire_standard_boot_triggers(); /* late-init（如声明） */
             rc_exec_trigger("early-boot");
-            rc_fire_standard_boot_triggers();
+            rc_fire_boot_trigger();           /* boot（如声明） */
             launcher_pid = g_launcher_pid;
             launcher_early = 1;
         } else {
@@ -1987,8 +2016,9 @@ int main(void) {
                 logmsg("[qinit] executing /init.rc (early-init -> init -> early-boot)\n");
                 rc_exec_trigger("early-init");
                 rc_exec_trigger("init");
+                rc_fire_standard_boot_triggers(); /* late-init（如声明） */
                 rc_exec_trigger("early-boot");
-                rc_fire_standard_boot_triggers();
+                rc_fire_boot_trigger();           /* boot（如声明） */
                 launcher_pid = g_launcher_pid;
                 logmsg("[qinit] services_ready\n");
             } else {

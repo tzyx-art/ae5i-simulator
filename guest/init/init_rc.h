@@ -13,7 +13,7 @@
 
 #define RC_MAX_SERVICES   64
 #define RC_MAX_ACTIONS    64
-#define RC_MAX_CMDS       96
+#define RC_MAX_CMDS       96    /* 单个 action 的命令数上限（命令数组按需堆上增长，不再静态占 64×96） */
 #define RC_MAX_ARGS       8
 #define RC_MAX_ENVS       12
 #define RC_MAX_PROPS      256
@@ -67,8 +67,11 @@ typedef struct {
     rc_action_kind_t kind;
     char name[128];
     char prop_val[128];   /* 精确值，或 "*" 通配 */
-    rc_cmd_t cmds[RC_MAX_CMDS];
+    /* 命令数组按需堆上分配（8 起步、2 倍扩容，封顶 RC_MAX_CMDS）：之前内联 96 条让 g_rc 静态段
+     * 白占 ~13MB（64×96×2KB），绝大部分 action 只有个位数命令。 */
+    rc_cmd_t *cmds;
     int ncmds;
+    int cap;
     int fired;
 } rc_action_t;
 
@@ -92,7 +95,10 @@ typedef struct {
     char first_missing_import[128];
 } rc_config_t;
 
+/* 初始化/清零配置。cfg 必须是静态/已清零内存，或此前调用过 rc_config_free()。 */
 void rc_init_config(rc_config_t *cfg);
+/* 释放 action 命令数组并清零配置（主机单测/重载场景用；qinit 常驻进程内不调用）。 */
+void rc_config_free(rc_config_t *cfg);
 int rc_load_file(rc_config_t *cfg, const char *path, int depth);
 int rc_parse_text(rc_config_t *cfg, const char *text, const char *source_name, int depth);
 rc_service_t *rc_find_service(rc_config_t *cfg, const char *name);

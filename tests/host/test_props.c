@@ -11,8 +11,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 /* ---- 独立参考实现：严格按固件 libcutils.so 反汇编的 __system_property_find/__system_property_read 逻辑 ----
@@ -82,7 +85,87 @@ static int count_persist_foreach(const char *name, const char *value, void *ud) 
     return 0;
 }
 
+static long long t_mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* 属性 socket 必须是非阻塞的：慢速滴流 / 只连不发的客户端不能把 init 主循环拖住。
+ * 旧实现是同步 read + 每读 500ms 超时（滴流可续命几十秒）；现在每轮只读当前可读数据，
+ * 半包槽 200ms 绝对截止。 */
+static void test_prop_socket_nonblock(void) {
+    char dir[] = "/tmp/ae5i_propsock_XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char area_path[256], sock_path[256];
+    snprintf(area_path, sizeof area_path, "%s/__properties__", dir);
+    snprintf(sock_path, sizeof sock_path, "%s/property_service", dir);
+
+    prop_service_t ps;
+    memset(&ps, 0, sizeof ps);
+    assert(prop_service_init(&ps, area_path, sock_path, 0x8000, NULL, NULL, NULL) == 0);
+
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", sock_path);
+    struct prop_msg msg;
+    memset(&msg, 0, sizeof msg);
+    msg.cmd = PROP_MSG_SETPROP;
+    snprintf(msg.name, sizeof msg.name, "test.sock.drip");
+    snprintf(msg.value, sizeof msg.value, "drip");
+
+    /* 1) 滴流客户端：先发 1 字节 → poll 必须立刻返回、不阻塞、不生效 */
+    int c1 = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(c1 >= 0 && connect(c1, (struct sockaddr *)&sa, sizeof sa) == 0);
+    assert(write(c1, &msg, 1) == 1);
+    long long t0 = t_mono_ms();
+    assert(prop_service_poll(&ps) == 0);
+    assert(t_mono_ms() - t0 < 100);
+    char v[PROP_VALUE_MAX];
+    assert(prop_service_get(&ps, "test.sock.drip", v, sizeof v) == -1);
+
+    /* 补齐余下 195 字节 → 下一次 poll 完成并回 "ok" */
+    assert(write(c1, (const char *)&msg + 1, sizeof msg - 1) == (ssize_t)(sizeof msg - 1));
+    assert(prop_service_poll(&ps) == 1);
+    assert(prop_service_get(&ps, "test.sock.drip", v, sizeof v) == 0 && strcmp(v, "drip") == 0);
+    char ok[8];
+    assert(read(c1, ok, sizeof ok) == 2 && memcmp(ok, "ok", 2) == 0);
+    close(c1);
+
+    /* 2) 只连不发：poll 不阻塞；超过 PROP_CLIENT_TIMEOUT_MS 后槽位释放，不泄漏也不堵后面的人 */
+    int c2 = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(c2 >= 0 && connect(c2, (struct sockaddr *)&sa, sizeof sa) == 0);
+    t0 = t_mono_ms();
+    assert(prop_service_poll(&ps) == 0);
+    assert(t_mono_ms() - t0 < 100);
+    usleep((PROP_CLIENT_TIMEOUT_MS + 80) * 1000);
+    assert(prop_service_poll(&ps) == 0);
+    /* 服务端已关闭该连接：recv 返回 0（EOF） */
+    char tmp[4];
+    assert(recv(c2, tmp, sizeof tmp, 0) == 0);
+    close(c2);
+    /* 4 个槽必须全部空闲（只有一个被占用过且已超时清理） */
+    for (int i = 0; i < PROP_MAX_CLIENTS; ++i) assert(ps.clients[i].fd == -1);
+
+    /* 3) 超时后新客户端仍正常工作 */
+    memset(&msg, 0, sizeof msg);
+    msg.cmd = PROP_MSG_SETPROP;
+    snprintf(msg.name, sizeof msg.name, "test.sock.after");
+    snprintf(msg.value, sizeof msg.value, "ok1");
+    int c3 = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(c3 >= 0 && connect(c3, (struct sockaddr *)&sa, sizeof sa) == 0);
+    assert(write(c3, &msg, sizeof msg) == (ssize_t)sizeof msg);
+    assert(prop_service_poll(&ps) == 1);
+    assert(prop_service_get(&ps, "test.sock.after", v, sizeof v) == 0 && strcmp(v, "ok1") == 0);
+    close(c3);
+
+    prop_service_close(&ps);
+}
+
 int main(void) {
+    test_prop_socket_nonblock();
+
     char dir[] = "/tmp/ae5i_prop_test_XXXXXX";
     assert(mkdtemp(dir) != NULL);
     char area_path[256], sock_path[256], persist_path[256], defprop[256];
@@ -124,6 +207,11 @@ int main(void) {
     assert(chg_n == 3); /* ro.start.Launcher, test.demo=a, test.demo=b */
     assert(strcmp(chg_log[1], "test.demo=a") == 0 && strcmp(chg_log[2], "test.demo=b") == 0);
     assert(prop_service_get(&ps, "test.demo", v, sizeof v) == 0 && strcmp(v, "b") == 0);
+
+    /* ro.* 只读判定是“属性已存在”，与值是否为空无关：先设空值后续也不能被覆盖 */
+    assert(prop_service_set(&ps, "ro.empty.first", "", 1) == 0);
+    assert(prop_service_set(&ps, "ro.empty.first", "x", 1) == -3);
+    assert(prop_service_get(&ps, "ro.empty.first", v, sizeof v) == 0 && v[0] == '\0');
 
     /* 名称/值校验 */
     assert(prop_service_set(&ps, "", "x", 0) == -1);
