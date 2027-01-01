@@ -1957,8 +1957,9 @@ static int copy_new_file(const char *src, const char *dst) {
  * （chipcheck 在 QEMU 里读不到 GPIO/串口会返回 RG450，AE5i 的 BW2231/8733BS 就被选成 8821cs）。
  * 因此在跑 init.rc 前，按平台 profile 把 platform/etc/ae5i-sim/nvm/<profile>/ 下默认文件拷进
  * /tmp/sp/media/flash/nvm（已存在不覆盖）。profile 优先取 cmdline qnvm_profile=，否则从固件
- * /application/appinfo.rc 的 SP_CONFIG_MODEL_PLATFORM_CFG 自动识别；找不到 profile 夹具时回退
- * /etc/ae5i-sim/nvm 根目录（兼容旧夹具），都没有则不注入，避免给未知车型塞 AE5i 专用 NVM。 */
+ * /application/appinfo.rc 的 SP_CONFIG_MODEL_PLATFORM_CFG 自动识别（支持引号、跳过注释行）；
+ * 找不到 profile 夹具或无 profile 时回退 /etc/ae5i-sim/nvm 根目录（仅当其中确有常规文件，
+ * 兼容旧夹具），都没有则不注入，避免给未知车型塞 AE5i 专用 NVM。 */
 static int nvm_profile_token_ok(const char *s) {
     if (!s || !*s) return 0;
     size_t n = strlen(s);
@@ -1969,6 +1970,23 @@ static int nvm_profile_token_ok(const char *s) {
         if (!(isalnum(c) || c == '_' || c == '-' || c == '.')) return 0;
     }
     return 1;
+}
+
+/* 目录里是否有常规文件（profile 夹具/根回退目录是否为有效夹具）。 */
+static int dir_has_regular_files(const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    int found = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char path[320];
+        snprintf(path, sizeof path, "%.200s/%.100s", dir, de->d_name);
+        struct stat st;
+        if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) { found = 1; break; }
+    }
+    closedir(d);
+    return found;
 }
 
 static int detect_platform_cfg(char *out, size_t cap) {
@@ -1986,19 +2004,37 @@ static int detect_platform_cfg(char *out, size_t cap) {
         close(fd);
         if (n <= 0) continue;
         buf[n] = '\0';
-        for (char *p = buf; (p = strstr(p, kkey)) != NULL; ++p) {
-            if (p > buf && p[-1] != ' ' && p[-1] != '\t' && p[-1] != '\n' && p[-1] != '\r') continue;
-            char *v = p + sizeof(kkey) - 1;
-            if (*v != ' ' && *v != '\t') continue; /* 必须是完整 key，不接受前缀匹配 */
-            while (*v == ' ' || *v == '\t') v++;
-            size_t i = 0;
-            while (v[i] && v[i] != ' ' && v[i] != '\t' && v[i] != '\r' && v[i] != '\n' && v[i] != '#'
-                   && i < cap - 1) {
-                out[i] = v[i];
-                i++;
+        char *line = buf;
+        while (line && *line) {
+            char *eol = strchr(line, '\n');
+            char *next = eol ? eol + 1 : NULL;
+            if (eol) *eol = '\0';
+            char *s = line;
+            while (*s == ' ' || *s == '\t' || *s == '\r') s++;
+            if (*s && *s != '#') { /* 跳过整行注释 */
+                char *p = strstr(s, kkey);
+                if (p && (p == s || p[-1] == ' ' || p[-1] == '\t')) {
+                    char *v = p + sizeof(kkey) - 1;
+                    if (*v == ' ' || *v == '\t') {
+                        while (*v == ' ' || *v == '\t') v++;
+                        char quote = 0;
+                        if (*v == '"' || *v == '\'') quote = *v++;
+                        size_t i = 0;
+                        while (v[i] && i < cap - 1) {
+                            if (quote) {
+                                if (v[i] == quote) break;
+                            } else if (v[i] == ' ' || v[i] == '\t' || v[i] == '\r' || v[i] == '#' || v[i] == '"' || v[i] == '\'') {
+                                break;
+                            }
+                            out[i] = v[i];
+                            i++;
+                        }
+                        out[i] = '\0';
+                        if (nvm_profile_token_ok(out)) return 1;
+                    }
+                }
             }
-            out[i] = '\0';
-            if (nvm_profile_token_ok(out)) return 1;
+            line = next;
         }
     }
     return 0;
@@ -2007,39 +2043,38 @@ static int detect_platform_cfg(char *out, size_t cap) {
 static void seed_nvm_defaults(void) {
     char profile[64];
     char srcdir[192];
-    DIR *d = NULL;
-
     profile[0] = '\0';
-    if (!g_nvm_profile[0]) {
-        if (!detect_platform_cfg(profile, sizeof profile)) {
-            logmsg("[qinit] nvm profile: no SP_CONFIG_MODEL_PLATFORM_CFG / qnvm_profile, skip default seeding\n");
-            return;
-        }
-    }
+    srcdir[0] = '\0';
+
+    /* 1) 显式覆盖优先；非法 token 记告警后回退自动识别（不直接放行到 root） */
     if (g_nvm_profile[0]) {
         if (nvm_profile_token_ok(g_nvm_profile)) {
             snprintf(profile, sizeof profile, "%s", g_nvm_profile);
         } else {
-            char wb[160];
-            snprintf(wb, sizeof wb, "[qinit] WARNING invalid qnvm_profile ignored: %.48s\n", g_nvm_profile);
+            char wb[200];
+            snprintf(wb, sizeof wb, "[qinit] WARNING invalid qnvm_profile ignored (auto-detect fallback): %.48s\n", g_nvm_profile);
             logmsg(wb);
         }
     }
+    /* 2) 否则从固件 appinfo.rc 的 SP_CONFIG_MODEL_PLATFORM_CFG 自动识别 */
+    if (!profile[0]) {
+        if (!detect_platform_cfg(profile, sizeof profile)) profile[0] = '\0';
+    }
+    /* 3) profile 夹具目录；不存在/无常规文件则回退 /etc/ae5i-sim/nvm 根目录（兼容旧夹具） */
     if (profile[0]) {
         snprintf(srcdir, sizeof srcdir, "/etc/ae5i-sim/nvm/%s", profile);
-        d = opendir(srcdir);
-        if (!d) {
-            char wb[220];
-            snprintf(wb, sizeof wb, "[qinit] nvm profile %s has no fixture dir, fallback /etc/ae5i-sim/nvm\n", profile);
+        if (!dir_has_regular_files(srcdir)) {
+            char wb[280];
+            snprintf(wb, sizeof wb, "[qinit] nvm profile %.48s has no fixture dir/files, fallback /etc/ae5i-sim/nvm\n", profile);
             logmsg(wb);
+            srcdir[0] = '\0';
         }
     }
-    if (!d) {
+    if (!srcdir[0]) {
         snprintf(srcdir, sizeof srcdir, "/etc/ae5i-sim/nvm");
-        d = opendir(srcdir);
-        if (!d) {
-            char wb[200];
-            snprintf(wb, sizeof wb, "[qinit] nvm profile: no fixture for profile '%s', skip\n",
+        if (!dir_has_regular_files(srcdir)) {
+            char wb[220];
+            snprintf(wb, sizeof wb, "[qinit] nvm profile: no fixture for profile '%.48s', skip default seeding\n",
                      profile[0] ? profile : "<none>");
             logmsg(wb);
             return;
@@ -2052,10 +2087,17 @@ static void seed_nvm_defaults(void) {
     const char *dstdir = "/tmp/sp/media/flash/nvm";
     mkdir_parents(dstdir);
     mkdir(dstdir, 0755);
+    DIR *d = opendir(srcdir);
+    if (!d) {
+        char wb[240];
+        snprintf(wb, sizeof wb, "[qinit] WARNING nvm fixture open failed: %.160s\n", srcdir);
+        logmsg(wb);
+        return;
+    }
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (de->d_name[0] == '.') continue;
-        char sp[320], dp[320];
+        char sp[384], dp[384];
         snprintf(sp, sizeof sp, "%.220s/%.100s", srcdir, de->d_name);
         snprintf(dp, sizeof dp, "%.200s/%.100s", dstdir, de->d_name);
         struct stat st;

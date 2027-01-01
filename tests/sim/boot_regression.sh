@@ -109,7 +109,8 @@ on late-init
 on property:test.retrigger=1
     trigger boot
 on property:test.block=1
-    exec /bin/sleep 2
+    setprop test.block_running 1
+    exec /bin/sleep 3
     setprop test.block_done 1
 on early-boot
     setprop test.phase early-boot

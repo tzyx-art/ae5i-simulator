@@ -322,7 +322,7 @@ static int cfcp_plugin_open(void **ctx_out, const char *path, int flags, mode_t 
         return 0;
     }
     int seq = __sync_add_and_fetch(&g_open_seq, 1);
-    int refs = __sync_add_and_fetch(&g_active_opens, 1);
+    int refs = cfcp_open_ref(&g_active_opens);
     int compat = sim_mode() == 2;
     int poison = cfcp_open_should_poison(refs, compat);
     if (refs > 1 && compat) {
@@ -339,7 +339,7 @@ static int cfcp_plugin_open(void **ctx_out, const char *path, int flags, mode_t 
     }
     cfcp_ctx_t *ctx = (cfcp_ctx_t *)calloc(1, sizeof *ctx);
     if (!ctx) {
-        __sync_sub_and_fetch(&g_active_opens, 1);
+        (void)cfcp_close_unref(&g_active_opens);
         return -ENOMEM;
     }
     ctx->poison = poison;
@@ -442,6 +442,18 @@ static void cfcp_record_set_item(unsigned prop, const unsigned char *pl, unsigne
     else if (prop == PROP_SET_ITEM6 && blen <= sizeof g_set_item6) memcpy(g_set_item6, pl, blen);
 }
 
+/* 通过 pipe 写入验证用户指针前 n 字节可读：成功即说明 copy_from_user 能成功；EFAULT 对应
+ * 内核 copy_from_user 失败。不直接解引用坏指针，避免模拟器进程被 SIGSEGV 误杀。 */
+static int cfcp_user_readable(const void *arg, size_t n) {
+    if (!arg || n == 0) return 0;
+    int p[2];
+    if (pipe(p) != 0) return 0;
+    ssize_t w = write(p[1], arg, n); /* 0x208 字节 << 管道容量，不会阻塞 */
+    close(p[0]);
+    close(p[1]);
+    return w == (ssize_t)n;
+}
+
 static int cfcp_handle_tx(cfcp_ctx_t *ctx, unsigned long request, void *arg) {
     unsigned tc = __sync_add_and_fetch(&g_tx_calls, 1);
     const unsigned char *fp = (const unsigned char *)arg;
@@ -503,6 +515,22 @@ static int cfcp_plugin_ioctl(void *vctx, unsigned long request, void *arg) {
         }
         cfcp_log("ioctl primary START(0x4545) ok");
         return 0;
+    case CFCP_IOCTL_CLASS_START_COPY: {
+        /* 0x4566（rcar-taurus-cfcp.ko 0x2a..0x92）：先 copy_from_user(0x208)；失败 -EFAULT 且
+         * 不触碰 private_data；成功后与 0x4545 共用 private_data(+9)=1 分支，毒 fd 同样 oops。 */
+        if (!cfcp_user_readable(arg, 0x208)) {
+            cfcp_log("ioctl %s 0x%lx copy_from_user(0x208) failed -> EFAULT",
+                     ctx->poison ? "poison" : "primary", request);
+            errno = EFAULT;
+            return -1;
+        }
+        if (ctx->poison) {
+            cfcp_log("ioctl poison req=0x%lx (0x4566 copy ok)", request);
+            poison_oops(-1, request);
+        }
+        cfcp_log("ioctl primary 0x4566 copy ok -> private_data+9=1");
+        return 0;
+    }
     case CFCP_IOCTL_CLASS_TX:
         /* TX path in the real driver only touches the user header/payload and signal globals,
          * not file->private_data; it is therefore allowed on a poison fd too. */
@@ -519,7 +547,7 @@ static int cfcp_plugin_close(void *vctx) {
     cfcp_ctx_t *ctx = (cfcp_ctx_t *)vctx;
     if (!ctx) return 0;
     if (ctx->counted) {
-        int left = __sync_sub_and_fetch(&g_active_opens, 1);
+        int left = cfcp_close_unref(&g_active_opens);
         cfcp_log("close (poison=%d) active=%d", ctx->poison, left);
     }
     free(ctx);

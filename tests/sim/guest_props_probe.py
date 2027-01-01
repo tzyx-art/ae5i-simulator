@@ -91,7 +91,7 @@ def main() -> int:
         "echo PROBE_END",
     ])
     s.sendall(script.encode() + b"\r")
-    out = recv_until(s, r"PROBE_END", 45.0)
+    out = recv_until(s, r"PROBE_END", 75.0)
     s.close()
 
     expect = {

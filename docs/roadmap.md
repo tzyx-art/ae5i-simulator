@@ -9,7 +9,7 @@
 - NVM 默认夹具按平台 profile 选择（`qnvm_profile=` / `appinfo.rc` `PLATFORM_CFG` 自动识别）。
 - 其余 `exec` 工具/脚本审计（`mdev -s`、`insmod_wifi_driver.sh`、`usb_*`、`volume_control`、`device_control`）。
 - qinit 在同步 `exec` / `msleep` / `wait` 等待期间继续服务属性 socket。
-- CFCP 小版本：active-open 引用计数与 close 语义、0x4512/0x4522/0x4532 TX、0x4545 毒 fd oops、0x4544 upgrade、未知 cmd 按原厂返回 0，host 单测 `test_cfcp`。
+- CFCP 小版本：active-open 引用计数与 close 语义、0x4512/0x4522/0x4532 TX、0x4545 毒 fd oops、0x4566（先 copy_from_user(0x208) 成功后同样写 private_data+9 → 毒 fd oops；失败 EFAULT 不碰 private_data）、0x4544 upgrade、未知 cmd 按原厂返回 0，host 单测 `test_cfcp`（refcount/open/ioctl 分类共用同一 inline 实现）。
 
 ## 明确推迟（Deferred）
 
@@ -23,6 +23,9 @@
 
 3. **完整 Wi‑Fi / wlan0 真驱动仿真**  
    vexpress 内核无法加载 mach-gemini 的 `spsdc.ko`/`8733bs.ko`；不采用替换固件 `nw_control` 二进制的方式冒充硬件。当前只保留审计与平台边界记录；真正的 Wi‑Fi 需单独立项评估虚拟 Wi‑Fi 硬件后端/内核方案。已知现象：停止 `nwserver` 时 v025 Launcher 会触发 `WifiManager.cpp:546 getSupplicantApAttr` 断言，探针已改用 `logserver` 做 ctl 测试。
+
+4. **CFCP 跨进程全局 refcount**  
+   cfcp 插件随 `libae5i_sim_core.so` 注入，只加载在 Launcher 进程；`g_active_opens` 是进程内静态，和原厂驱动的内核全局 refcount 不同（其他服务走 `ota_hook` 的 cfcp 桩）。当前 poisons 固件场景（同一进程两次 open）不依赖跨进程；若要覆盖多进程并发 open/close 或非 Launcher 进程的 cfcp 访问，需要把 refcount/poison 状态放到 `/tmp/sp` 共享文件 + 锁，并评估其他服务进程接入的真实性。
 
 ## 不做
 
