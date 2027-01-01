@@ -20,6 +20,8 @@
 #include <termios.h>
 #include <poll.h>
 
+#include "init_rc.h"
+
 #define BINDERFS_MAX_NAME 255
 struct binderfs_device {
     char name[BINDERFS_MAX_NAME + 1];
@@ -106,23 +108,61 @@ static char *envp[128];
 static char *launcher_envp[128];
 static int nenv = 0;
 
-static void addenv(const char *s) { envp[nenv++] = strdup(s); envp[nenv] = NULL; }
+/* 固件 /init.rc 解析结果：所有服务、setenv、LD_PRELOAD、on property 均严格以固件为准。 */
+static rc_config_t g_rc;
+static int g_rc_active = 0;
+static pid_t g_launcher_pid = -1;
+static const char *g_platform_preload = "/lib/fakeprop.so /lib/ipcshim.so";
 
-/* WS 库只注入 Launcher 进程，避免其它原厂服务也拉起 Qt；其余进程保持原环境。 */
-
-/* 原厂 init 会 source /usr/local/sdkinfo.rc，把 SP_CONFIG_MODEL_* 导出给所有
- * 固件进程（ConfigWord、车型/项目码、部件号等）。模拟器自带 init 之前没做这步，
- * 导致官方固件 ConfigWord 全 0：refresh_speed 进入未配置分支，车速永远停在皮肤
- * 占位值 78 km/h。这里按原厂行为解析并注入环境。 */
-static void load_sdkinfo_env(void) {
-    const char *paths[] = { "/usr/local/sdkinfo.rc", "/tmp/sp/usr/local/sdkinfo.rc", NULL };
-    int fd = -1;
-    for (int i = 0; paths[i]; i++) {
-        fd = open(paths[i], O_RDONLY);
-        if (fd >= 0) break;
+static void addenv(const char *s);
+static void set_env_kv(char *arr[], int *count, int max_count, const char *key, const char *val) {
+    if (!key || !*key || !val) return;
+    size_t klen = strlen(key);
+    for (int i = 0; i < *count; ++i) {
+        if (strncmp(arr[i], key, klen) == 0 && arr[i][klen] == '=') {
+            size_t total = klen + 1 + strlen(val) + 1;
+            char *ns = malloc(total);
+            if (!ns) return;
+            snprintf(ns, total, "%s=%s", key, val);
+            free(arr[i]);
+            arr[i] = ns;
+            return;
+        }
     }
-    if (fd < 0) { logmsg("[qinit] sdkinfo.rc not found\n"); return; }
-    char buf[4096];
+    if (*count >= max_count - 1) return;
+    size_t total = klen + 1 + strlen(val) + 1;
+    char *ns = malloc(total);
+    if (!ns) return;
+    snprintf(ns, total, "%s=%s", key, val);
+    arr[(*count)++] = ns;
+    arr[*count] = NULL;
+}
+
+static const char *get_env_kv(char *const arr[], int count, const char *key) {
+    size_t klen = strlen(key);
+    for (int i = 0; i < count; ++i) {
+        if (strncmp(arr[i], key, klen) == 0 && arr[i][klen] == '=') return arr[i] + klen + 1;
+    }
+    return NULL;
+}
+
+static void addenv(const char *s) {
+    const char *eq = strchr(s, '=');
+    if (!eq) return;
+    char key[128];
+    size_t klen = (size_t)(eq - s);
+    if (klen >= sizeof(key)) klen = sizeof(key) - 1;
+    memcpy(key, s, klen);
+    key[klen] = '\0';
+    set_env_kv(envp, &nenv, 128, key, eq + 1);
+}
+
+/* 原厂 init 会 source /usr/local/sdkinfo.rc 与 /application/appinfo.rc，把
+ * SP_CONFIG_MODEL_* 导出给所有固件进程。 */
+static void load_laterc_file(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return;
+    char buf[8192];
     ssize_t n = read(fd, buf, sizeof(buf) - 1);
     close(fd);
     if (n <= 0) return;
@@ -131,6 +171,7 @@ static void load_sdkinfo_env(void) {
     for (char *line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
         char *p = line;
         while (*p == ' ' || *p == '\t' || *p == '\r') p++;
+        if (!*p || *p == '#' || strncmp(p, "on ", 3) == 0) continue;
         if (strncmp(p, "export ", 7) == 0) p += 7;
         char *key = p;
         char *val = strchr(p, ' ');
@@ -140,40 +181,69 @@ static void load_sdkinfo_env(void) {
         while (*val == ' ' || *val == '\t') val++;
         char *e = val + strlen(val);
         while (e > val && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r')) *--e = 0;
-        if (*key && *val && nenv < 120) {
-            char kv[512];
-            snprintf(kv, sizeof kv, "%s=%s", key, val);
-            addenv(kv);
+        if (*key && *val) {
+            rc_set_export(&g_rc, key, val);
+            set_env_kv(envp, &nenv, 128, key, val);
         }
     }
 }
 
-static void build_launcher_env(void) {
-    int has_settings = (access("/usr/local/lib/libae5settings.so", R_OK) == 0);
+static void build_service_env(const rc_service_t *svc, char *out[], int max_out) {
+    int is_launcher = (svc && strcmp(svc->name, "Launcher") == 0);
+    int has_ota_hook = (access("/usr/local/lib/libae5i_sim_ota_hook.so", R_OK) == 0);
+    int n = 0;
+    out[0] = NULL;
+    /* 1. 基础全局环境（排除 LD_PRELOAD，下面按固件规则单独合并） */
     for (int i = 0; i < nenv; ++i) {
-        if (strncmp(envp[i], "LD_PRELOAD=", 11) == 0) {
-            const char *rest = envp[i] + 11;
-            const char *hook = "/usr/local/lib/libae5i_sim_ota_hook.so";
-            if (strncmp(rest, hook, strlen(hook)) == 0) {
-                rest += strlen(hook);
-                while (*rest == ' ') rest++;
-            }
-            char buf[512];
-            if (has_settings) {
-                snprintf(buf, sizeof buf,
-                         "LD_PRELOAD=/usr/local/lib/libae5i_sim_core.so /usr/local/lib/libae5settings.so %s",
-                         rest);
+        if (strncmp(envp[i], "LD_PRELOAD=", 11) == 0) continue;
+        if (n < max_out - 1) out[n++] = strdup(envp[i]);
+    }
+    out[n] = NULL;
+
+    /* 2. 固件 service 块显式声明的 setenv（严禁猜测或补写不存在的环境变量/库） */
+    char fw_preload[512];
+    fw_preload[0] = '\0';
+    if (svc) {
+        for (int i = 0; i < svc->nenvs; ++i) {
+            if (strcmp(svc->envs[i].key, "LD_PRELOAD") == 0) {
+                snprintf(fw_preload, sizeof(fw_preload), "%s", svc->envs[i].val);
             } else {
-                snprintf(buf, sizeof buf,
-                         "LD_PRELOAD=/usr/local/lib/libae5i_sim_core.so %s",
-                         rest);
+                set_env_kv(out, &n, max_out, svc->envs[i].key, svc->envs[i].val);
             }
-            launcher_envp[i] = strdup(buf);
-        } else {
-            launcher_envp[i] = strdup(envp[i]);
         }
     }
-    launcher_envp[nenv] = NULL;
+
+    /* 3. LD_PRELOAD：
+     *    - Launcher：模拟器核心插件桥 + 固件自带 LD_PRELOAD + 平台 fakeprop/ipcshim
+     *    - 其它服务：OTA hook（仅仿真宿主机捕捉触发） + 固件自带 LD_PRELOAD + 平台 fakeprop/ipcshim
+     */
+    char preload[1024];
+    preload[0] = '\0';
+    if (is_launcher) {
+        snprintf(preload, sizeof(preload), "/usr/local/lib/libae5i_sim_core.so%s%s %s",
+                 fw_preload[0] ? " " : "", fw_preload, g_platform_preload);
+    } else if (has_ota_hook) {
+        snprintf(preload, sizeof(preload), "/usr/local/lib/libae5i_sim_ota_hook.so%s%s %s",
+                 fw_preload[0] ? " " : "", fw_preload, g_platform_preload);
+    } else {
+        snprintf(preload, sizeof(preload), "%s%s%s",
+                 fw_preload, fw_preload[0] ? " " : "", g_platform_preload);
+    }
+    set_env_kv(out, &n, max_out, "LD_PRELOAD", preload);
+}
+
+static void free_env_list(char *arr[]) {
+    for (int i = 0; arr[i]; ++i) {
+        free(arr[i]);
+        arr[i] = NULL;
+    }
+}
+
+static void build_launcher_env(void) {
+    /* 保留仅用于非 rc 回退路径；rc 生效时统一走 build_service_env(Launcher)。 */
+    const rc_service_t *lsvc = g_rc_active ? rc_find_service(&g_rc, "Launcher") : NULL;
+    free_env_list(launcher_envp);
+    build_service_env(lsvc, launcher_envp, 128);
 }
 
 static void mkdir_parents(const char *path);
@@ -384,24 +454,236 @@ static void qsleep(int ms) {
 
 static pid_t run_bg(const char *name, const char *path, const char *logpath);
 
+static void rc_exec_trigger(const char *trigger_name);
+static void rc_set_prop(const char *key, const char *val);
+static pid_t rc_start_service(const char *name);
+static void rc_class_start(const char *cls);
+
+static int is_sim_skipped_service(const char *name) {
+    /* 串口 console / 看门狗宠物在模拟器里已有宿主机制接管或无硬件节点，避免抢占 console/无限报错 */
+    return strcmp(name, "console") == 0 ||
+           strcmp(name, "watchdog_pet") == 0 ||
+           strcmp(name, "readbtchip") == 0;
+}
+
+static int is_sim_skipped_exec(const rc_cmd_t *cmd) {
+    if (cmd->argc <= 0) return 1;
+    /* sys_setup.sh 会试图 swapon zram0 / overlay /system/etc（模拟器内核/根文件系统不同） */
+    for (int i = 0; i < cmd->argc; ++i) {
+        if (strstr(cmd->args[i], "sys_setup.sh") || strstr(cmd->args[i], "launcherAdj.sh")) return 1;
+    }
+    return 0;
+}
+
+static void rc_run_action_cmds(rc_action_t *act) {
+    for (int i = 0; i < act->ncmds; ++i) {
+        rc_cmd_t *cmd = &act->cmds[i];
+        if (strcmp(cmd->verb, "start") == 0 && cmd->argc >= 1) {
+            if (!is_sim_skipped_service(cmd->args[0])) {
+                rc_start_service(cmd->args[0]);
+            }
+        } else if (strcmp(cmd->verb, "class_start") == 0 && cmd->argc >= 1) {
+            rc_class_start(cmd->args[0]);
+        } else if (strcmp(cmd->verb, "setprop") == 0 && cmd->argc >= 2) {
+            rc_set_prop(cmd->args[0], cmd->args[1]);
+        } else if (strcmp(cmd->verb, "trigger") == 0 && cmd->argc >= 1) {
+            rc_exec_trigger(cmd->args[0]);
+        } else if (strcmp(cmd->verb, "export") == 0 && cmd->argc >= 2) {
+            rc_set_export(&g_rc, cmd->args[0], cmd->args[1]);
+            if (strcmp(cmd->args[0], "LATERC") != 0) {
+                /* 保留模拟器虚拟显示后端适配（vexpress 无真实 DirectFB 硬件与 VT 切换），
+                 * 其余来自 init.*.rc 的 export 原样生效。 */
+                if (strcmp(cmd->args[0], "QT_QPA_PLATFORM") == 0) {
+                    /* keep linuxfb platform plugin for QEMU /dev/fb0 */
+                } else if (strcmp(cmd->args[0], "DFBARGS") == 0 && !strstr(cmd->args[1], "no-vt")) {
+                    char dfb[640];
+                    snprintf(dfb, sizeof(dfb), "%s,no-vt", cmd->args[1]);
+                    set_env_kv(envp, &nenv, 128, "DFBARGS", dfb);
+                } else {
+                    set_env_kv(envp, &nenv, 128, cmd->args[0], cmd->args[1]);
+                }
+            }
+        } else if (strcmp(cmd->verb, "mkdir") == 0 && cmd->argc >= 1) {
+            mkdir_parents(cmd->args[0]);
+        } else if (strcmp(cmd->verb, "exec") == 0 && cmd->argc >= 1) {
+            if (!is_sim_skipped_exec(cmd)) {
+                char *argv[RC_MAX_ARGS + 1];
+                int ac = 0;
+                for (int j = 0; j < cmd->argc && ac < RC_MAX_ARGS; ++j) argv[ac++] = cmd->args[j];
+                argv[ac] = NULL;
+                run_net_cmd(argv);
+            }
+        }
+        /* insmod / write / ifup / mount 由模拟器内核与平台初始化接管，避免破坏 vexpress 环境 */
+    }
+}
+
+static void rc_exec_trigger(const char *trigger_name) {
+    if (!trigger_name || !*trigger_name) return;
+    if (strcmp(trigger_name, "sdk_laterc") == 0 || strcmp(trigger_name, "app_laterc") == 0) {
+        const char *laterc = rc_get_export(&g_rc, "LATERC");
+        if (laterc && *laterc) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "[qinit] rc trigger %s -> load %s\n", trigger_name, laterc);
+            logmsg(msg);
+            load_laterc_file(laterc);
+        }
+        return;
+    }
+    char msg[160];
+    snprintf(msg, sizeof(msg), "[qinit] rc trigger %s\n", trigger_name);
+    logmsg(msg);
+    for (int i = 0; i < g_rc.nactions; ++i) {
+        rc_action_t *a = &g_rc.actions[i];
+        if (a->kind == RC_ACT_TRIGGER && strcmp(a->name, trigger_name) == 0) {
+            rc_run_action_cmds(a);
+        }
+    }
+}
+
+static void rc_set_prop(const char *key, const char *val) {
+    if (!key || !*key || !val) return;
+    int changed = rc_set_prop_val(&g_rc, key, val);
+    char msg[256];
+    snprintf(msg, sizeof(msg), "[qinit] rc setprop %s=%s (changed=%d)\n", key, val, changed);
+    logmsg(msg);
+    if (changed <= 0) return;
+    for (int i = 0; i < g_rc.nactions; ++i) {
+        rc_action_t *a = &g_rc.actions[i];
+        if (a->kind == RC_ACT_PROPERTY && strcmp(a->name, key) == 0 && strcmp(a->prop_val, val) == 0) {
+            rc_run_action_cmds(a);
+        }
+    }
+}
+
+static pid_t rc_start_service(const char *name) {
+    rc_service_t *svc = rc_find_service(&g_rc, name);
+    if (!svc) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "[qinit] rc start %s: not declared in init.rc\n", name);
+        logmsg(msg);
+        return -1;
+    }
+    if (svc->pid > 0) return svc->pid;
+    if (svc->argc <= 0) return -1;
+    if (access(svc->argv[0], X_OK) != 0) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "[qinit] rc start %s: missing %s\n", name, svc->argv[0]);
+        logmsg(msg);
+        return -1;
+    }
+
+    char *svc_env[160];
+    memset(svc_env, 0, sizeof(svc_env));
+    build_service_env(svc, svc_env, 160);
+
+    if (strcmp(name, "Launcher") == 0) {
+        int ncnt = 0;
+        while (svc_env[ncnt]) ncnt++;
+        const char *pl = get_env_kv(svc_env, ncnt, "LD_PRELOAD");
+        const char *zui = get_env_kv(svc_env, ncnt, "ZLINK_UI_ACTIVE");
+        char msg[512];
+        snprintf(msg, sizeof(msg), "[qinit] rc Launcher env LD_PRELOAD='%s' ZLINK_UI_ACTIVE='%s'\n",
+                 pl ? pl : "", zui ? zui : "<unset>");
+        logmsg(msg);
+    }
+
+    char *argv[RC_MAX_ARGS + 1];
+    int ac = 0;
+    for (int i = 0; i < svc->argc && ac < RC_MAX_ARGS; ++i) argv[ac++] = svc->argv[i];
+    argv[ac] = NULL;
+
+    pid_t p = fork();
+    if (p == 0) {
+        if (strcmp(name, "Launcher") == 0) chdir("/application");
+        int fd = open(svc->logpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
+        int nfd = open("/dev/null", O_RDONLY);
+        if (nfd >= 0) { dup2(nfd, 0); if (nfd > 0) close(nfd); }
+        execve(argv[0], argv, svc_env);
+        dprintf(2, "exec %s failed: %s\n", argv[0], strerror(errno));
+        _exit(127);
+    }
+    free_env_list(svc_env);
+    svc->pid = p;
+    svc->started = 1;
+    if (strcmp(name, "Launcher") == 0) g_launcher_pid = p;
+
+    char msg[256];
+    snprintf(msg, sizeof(msg), "[qinit] started %s pid=%d\n", name, p);
+    logmsg(msg);
+
+    /* 核心服务之间稍作让步，确保 servicemanager 先注册好 Binder */
+    if (strcmp(name, "servicemanager") == 0) usleep(150000);
+    else if (strcmp(name, "resourcemanager") == 0 || strcmp(name, "pfc_server") == 0 || strcmp(name, "vs_server") == 0) usleep(50000);
+    return p;
+}
+
+static void rc_class_start(const char *cls) {
+    if (!cls || !*cls) return;
+    for (int i = 0; i < g_rc.nservices; ++i) {
+        rc_service_t *svc = &g_rc.services[i];
+        if (svc->disabled) continue;
+        if (strcmp(svc->cls, cls) == 0 && !is_sim_skipped_service(svc->name)) {
+            rc_start_service(svc->name);
+        }
+    }
+}
+
+static void rc_reap_services(void) {
+    double now = mono_sec();
+    for (int i = 0; i < g_rc.nservices; ++i) {
+        rc_service_t *svc = &g_rc.services[i];
+        if (svc->pid > 0) {
+            int st = 0;
+            pid_t r = waitpid(svc->pid, &st, WNOHANG);
+            if (r == svc->pid) {
+                int sig = WIFSIGNALED(st) ? WTERMSIG(st) : 0;
+                int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+                char fb[192];
+                snprintf(fb, sizeof fb, "[qinit] %s exited signal=%d code=%d\n", svc->name, sig, code);
+                logmsg(fb);
+                if (strcmp(svc->name, "Launcher") == 0) {
+                    dump_log_tail("launcher.log", svc->logpath, 1400);
+                    int mf = open("/tmp/sp/log/launcher-exit", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                    if (mf >= 0) {
+                        char mb[128];
+                        int ml = snprintf(mb, sizeof mb, "signal=%d code=%d\n", sig, code);
+                        write(mf, mb, (size_t)ml);
+                        close(mf);
+                    }
+                    g_launcher_pid = -1;
+                }
+                svc->pid = -1;
+                if (!svc->oneshot && svc->started) {
+                    /* Launcher 崩溃后不无限高频刷屏，仅非崩溃或 2s 后按原厂策略重拉（毒固件崩溃日志保留） */
+                    if (strcmp(svc->name, "Launcher") == 0 && svc->crash_count >= 1) {
+                        svc->restart_at = 0.0;
+                    } else {
+                        svc->crash_count++;
+                        svc->restart_at = now + 2.0;
+                    }
+                }
+            }
+        } else if (svc->restart_at > 0.0 && now >= svc->restart_at) {
+            svc->restart_at = 0.0;
+            rc_start_service(svc->name);
+        }
+    }
+}
+
 static void start_deferred_services(void) {
+    /* 严禁无条件补拉 nwserver / bluetooth_server 等未在 init.rc 启动的服务 */
+    if (g_rc_active) return;
     if (services_started) return;
     services_started = 1;
     char b[128];
     snprintf(b, sizeof b, "[qinit] deferred_start ms=%.1f\n", mono_sec() * 1000.0);
     logmsg(b);
-    nice(5); /* 首帧已出，后台服务低优先级错峰拉起，避免抢 UI 的 CPU */
+    nice(5);
     run_bg("as_server", "/usr/local/bin/as_server", "/tmp/sp/log/as_server.log");
     usleep(150000);
     run_bg("device_server", "/usr/local/bin/device_server", "/tmp/sp/log/device_server.log");
-    if (access("/usr/local/bin/networkmanager", X_OK) == 0) {
-        usleep(100000);
-        run_bg("nwserver", "/usr/local/bin/networkmanager", "/tmp/sp/log/nwserver.log");
-    }
-    if (access("/usr/local/bin/bluetooth_server", X_OK) == 0) {
-        usleep(100000);
-        run_bg("bluetooth_server", "/usr/local/bin/bluetooth_server", "/tmp/sp/log/bluetooth_server.log");
-    }
 }
 
 /* CarPlay 接收端：仅 qcarplay=1 时启用。
@@ -638,6 +920,7 @@ static void spawn_simctl(void) {
 
 /* zui 模式：UI 极轻量，先拉起 UI 再启动原厂后台服务，保留车辆/音频/投屏硬解等能力 */
 static void start_all_services(void) {
+    if (g_rc_active) return;
     if (services_started) return;
     services_started = 1;
     logmsg("[qinit] starting services (zui mode)\n");
@@ -647,12 +930,6 @@ static void start_all_services(void) {
     run_bg("vs_server", "/usr/local/bin/vs_server", "/tmp/sp/log/vs_server.log");
     run_bg("as_server", "/usr/local/bin/as_server", "/tmp/sp/log/as_server.log");
     run_bg("device_server", "/usr/local/bin/device_server", "/tmp/sp/log/device_server.log");
-    if (access("/usr/local/bin/networkmanager", X_OK) == 0) {
-        run_bg("nwserver", "/usr/local/bin/networkmanager", "/tmp/sp/log/nwserver.log");
-    }
-    if (access("/usr/local/bin/bluetooth_server", X_OK) == 0) {
-        run_bg("bluetooth_server", "/usr/local/bin/bluetooth_server", "/tmp/sp/log/bluetooth_server.log");
-    }
 }
 
 /* 静态开机画面调色板：纯黑 / 深灰 / 浅灰 / 纯白（极简黑白 4 级灰阶） */
@@ -1089,21 +1366,43 @@ int main(void) {
     int eb = open("/proc/sys/kernel/core_pattern", O_WRONLY);
     if (eb >= 0) { close(eb); }
 
-    int has_ota_hook = (access("/usr/local/lib/libae5i_sim_ota_hook.so", R_OK) == 0);
+    /* 1. 仅加载基础平台环境（排除 LD_PRELOAD，避免重复） */
     for (int i = 0; base_env[i]; i++) {
         if (strncmp(base_env[i], "AE5_CFCP_SIM=", 13) == 0) {
             char cfcp_env[32];
             snprintf(cfcp_env, sizeof cfcp_env, "AE5_CFCP_SIM=%d", cfcp_sim);
             addenv(cfcp_env);
-        } else if (strncmp(base_env[i], "LD_PRELOAD=", 11) == 0 && has_ota_hook) {
-            char pl[512];
-            snprintf(pl, sizeof pl, "LD_PRELOAD=/usr/local/lib/libae5i_sim_ota_hook.so %s", base_env[i] + 11);
-            addenv(pl);
+        } else if (strncmp(base_env[i], "LD_PRELOAD=", 11) == 0) {
+            continue;
         } else {
             addenv(base_env[i]);
         }
     }
-    load_sdkinfo_env();
+    int has_ota_hook = (access("/usr/local/lib/libae5i_sim_ota_hook.so", R_OK) == 0);
+    if (has_ota_hook) {
+        char pl[256];
+        snprintf(pl, sizeof pl, "LD_PRELOAD=/usr/local/lib/libae5i_sim_ota_hook.so %s", g_platform_preload);
+        addenv(pl);
+    } else {
+        char pl[256];
+        snprintf(pl, sizeof pl, "LD_PRELOAD=%s", g_platform_preload);
+        addenv(pl);
+    }
+
+    /* 2. 解析固件 /init.rc（及其 import 的 init.*.rc），严格遵循固件服务与环境变量声明 */
+    rc_init_config(&g_rc);
+    if (rc_load_file(&g_rc, "/init.rc", 0) == 0 && g_rc.nservices > 0) {
+        g_rc_active = 1;
+        char rcb[160];
+        snprintf(rcb, sizeof rcb, "[qinit] parsed /init.rc: services=%d actions=%d imports=%d\n",
+                 g_rc.nservices, g_rc.nactions, g_rc.nimports);
+        logmsg(rcb);
+    } else {
+        g_rc_active = 0;
+        logmsg("[qinit] WARNING: /init.rc missing or empty, falling back to legacy boot\n");
+        load_laterc_file("/usr/local/sdkinfo.rc");
+        load_laterc_file("/application/appinfo.rc");
+    }
     build_launcher_env();
 
     logmsg("[qinit] devices check\n");
@@ -1121,48 +1420,37 @@ int main(void) {
     ensure_machine_id();
     setup_sim_network();
 
+    /* zlink-rescue 的重启也交由 rc_reap_services() 按 init.rc 管理 */
     pid_t rescue_pid = -1;
     double rescue_restart_at = 0.0;
-    if (access("/usr/local/bin/zlink-rescue", X_OK) == 0) {
-        rescue_pid = run_bg_env("zlink-rescue", "/usr/local/bin/zlink-rescue",
-                                "/tmp/sp/log/zlink-rescue-stdout.log", envp);
-    }
 
-    /* qzui=0（原厂 Launcher 宿主）时先把后台服务和 Launcher 拉起来，与 0.6s 开机动画并行，
-     * 让预算好的 LVGL 首帧在开机动画结束后立刻接管屏幕，而不是再等 Launcher 事件循环。 */
     int launcher_early = 0;
     pid_t launcher_pid = -1;
     if (early_launcher && ui_mode == 0 && access("/application/bin/Launcher", X_OK) == 0) {
         unlink("/tmp/sp/bootanim.done");
-        logmsg("[qinit] starting servicemanager (early, overlap bootanim)\n");
-        run_bg("servicemanager", "/usr/local/bin/servicemanager", "/tmp/sp/log/servicemanager.log");
-        qsleep(1000);
-        run_bg("resourcemanager", "/usr/local/bin/resourcemanager", "/tmp/sp/log/resourcemanager.log");
-        qsleep(300);
-        run_bg("pfc_server", "/usr/local/bin/pfc_server", "/tmp/sp/log/pfc_server.log");
-        qsleep(300);
-        run_bg("vs_server", "/usr/local/bin/vs_server", "/tmp/sp/log/vs_server.log");
-        qsleep(300);
-        if (!defer_services) {
-            services_started = 1;
-            run_bg("as_server", "/usr/local/bin/as_server", "/tmp/sp/log/as_server.log");
+        if (g_rc_active) {
+            logmsg("[qinit] executing /init.rc (early)\n");
+            rc_exec_trigger("early-init");
+            rc_exec_trigger("init");
+            rc_exec_trigger("early-boot");
+            launcher_pid = g_launcher_pid;
+            launcher_early = 1;
+        } else {
+            logmsg("[qinit] starting servicemanager (early fallback)\n");
+            run_bg("servicemanager", "/usr/local/bin/servicemanager", "/tmp/sp/log/servicemanager.log");
+            qsleep(1000);
+            run_bg("resourcemanager", "/usr/local/bin/resourcemanager", "/tmp/sp/log/resourcemanager.log");
             qsleep(300);
-            run_bg("device_server", "/usr/local/bin/device_server", "/tmp/sp/log/device_server.log");
-            if (access("/usr/local/bin/networkmanager", X_OK) == 0) {
-                qsleep(200);
-                run_bg("nwserver", "/usr/local/bin/networkmanager", "/tmp/sp/log/nwserver.log");
-            }
-            if (access("/usr/local/bin/bluetooth_server", X_OK) == 0) {
-                qsleep(200);
-                run_bg("bluetooth_server", "/usr/local/bin/bluetooth_server", "/tmp/sp/log/bluetooth_server.log");
-            }
+            run_bg("pfc_server", "/usr/local/bin/pfc_server", "/tmp/sp/log/pfc_server.log");
+            qsleep(300);
+            run_bg("vs_server", "/usr/local/bin/vs_server", "/tmp/sp/log/vs_server.log");
+            qsleep(300);
+            logmsg("[qinit] starting Launcher (early fallback)\n");
+            chdir("/application");
+            launcher_pid = run_bg_env("Launcher", "/application/bin/Launcher", "/tmp/sp/log/launcher.log", launcher_envp);
+            g_launcher_pid = launcher_pid;
+            launcher_early = 1;
         }
-        qsleep(1000);
-        qsleep(2000);
-        logmsg("[qinit] starting Launcher (early, overlap bootanim)\n");
-        chdir("/application");
-        launcher_pid = run_bg_env("Launcher", "/application/bin/Launcher", "/tmp/sp/log/launcher.log", launcher_envp);
-        launcher_early = 1;
     }
 
     double t_logo = mono_sec();
@@ -1196,36 +1484,32 @@ int main(void) {
         logmsg("[qinit] init done, idling\n");
     } else {
         if (!launcher_early) {
-            logmsg("[qinit] starting servicemanager\n");
-            run_bg("servicemanager", "/usr/local/bin/servicemanager", "/tmp/sp/log/servicemanager.log");
-            qsleep(1000);
-            run_bg("resourcemanager", "/usr/local/bin/resourcemanager", "/tmp/sp/log/resourcemanager.log");
-            qsleep(300);
-            run_bg("pfc_server", "/usr/local/bin/pfc_server", "/tmp/sp/log/pfc_server.log");
-            qsleep(300);
-            run_bg("vs_server", "/usr/local/bin/vs_server", "/tmp/sp/log/vs_server.log");
-            qsleep(300);
-            if (!defer_services) {
-                services_started = 1;
-                run_bg("as_server", "/usr/local/bin/as_server", "/tmp/sp/log/as_server.log");
+            if (g_rc_active) {
+                logmsg("[qinit] executing /init.rc (early-init -> init -> early-boot)\n");
+                rc_exec_trigger("early-init");
+                rc_exec_trigger("init");
+                rc_exec_trigger("early-boot");
+                launcher_pid = g_launcher_pid;
+                logmsg("[qinit] services_ready\n");
+            } else {
+                logmsg("[qinit] starting servicemanager (fallback)\n");
+                run_bg("servicemanager", "/usr/local/bin/servicemanager", "/tmp/sp/log/servicemanager.log");
+                qsleep(1000);
+                run_bg("resourcemanager", "/usr/local/bin/resourcemanager", "/tmp/sp/log/resourcemanager.log");
                 qsleep(300);
-                run_bg("device_server", "/usr/local/bin/device_server", "/tmp/sp/log/device_server.log");
-                if (access("/usr/local/bin/networkmanager", X_OK) == 0) {
-                    qsleep(200);
-                    run_bg("nwserver", "/usr/local/bin/networkmanager", "/tmp/sp/log/nwserver.log");
-                }
-                if (access("/usr/local/bin/bluetooth_server", X_OK) == 0) {
-                    qsleep(200);
-                    run_bg("bluetooth_server", "/usr/local/bin/bluetooth_server", "/tmp/sp/log/bluetooth_server.log");
-                }
+                run_bg("pfc_server", "/usr/local/bin/pfc_server", "/tmp/sp/log/pfc_server.log");
+                qsleep(300);
+                run_bg("vs_server", "/usr/local/bin/vs_server", "/tmp/sp/log/vs_server.log");
+                qsleep(300);
+                if (!defer_services) start_deferred_services();
+                qsleep(1000);
+                qsleep(2000);
+                logmsg("[qinit] services_ready\n");
+                logmsg("[qinit] starting Launcher (fallback)\n");
+                chdir("/application");
+                launcher_pid = run_bg_env("Launcher", "/application/bin/Launcher", "/tmp/sp/log/launcher.log", launcher_envp);
+                g_launcher_pid = launcher_pid;
             }
-            qsleep(1000);
-            qsleep(2000);
-            logmsg("[qinit] services_ready\n");
-            logmsg("[qinit] starting Launcher\n");
-            chdir("/application");
-            launcher_pid = run_bg_env("Launcher", "/application/bin/Launcher", "/tmp/sp/log/launcher.log", launcher_envp);
-            /* 模拟器不再重绘静态 Logo（见上） */
         }
         spawn_fbprobe();
         logmsg("[qinit] init done, idling\n");
@@ -1247,21 +1531,26 @@ int main(void) {
     }
 
     for (;;) {
-        if (rescue_pid > 0) {
-            int rst = 0;
-            pid_t rr = waitpid(rescue_pid, &rst, WNOHANG);
-            if (rr == rescue_pid) {
-                char fb[128];
-                snprintf(fb, sizeof fb, "[qinit] zlink-rescue exited status=%d, restarting in 1s\n", rst);
-                logmsg(fb);
-                rescue_pid = -1;
-                rescue_restart_at = mono_sec() + 1.0;
-            }
-        } else if (rescue_restart_at > 0.0 && mono_sec() >= rescue_restart_at) {
-            rescue_restart_at = 0.0;
-            if (access("/usr/local/bin/zlink-rescue", X_OK) == 0) {
-                rescue_pid = run_bg_env("zlink-rescue", "/usr/local/bin/zlink-rescue",
-                                        "/tmp/sp/log/zlink-rescue-stdout.log", envp);
+        if (g_rc_active) {
+            rc_reap_services();
+            launcher_pid = g_launcher_pid;
+        } else {
+            if (rescue_pid > 0) {
+                int rst = 0;
+                pid_t rr = waitpid(rescue_pid, &rst, WNOHANG);
+                if (rr == rescue_pid) {
+                    char fb[128];
+                    snprintf(fb, sizeof fb, "[qinit] zlink-rescue exited status=%d, restarting in 1s\n", rst);
+                    logmsg(fb);
+                    rescue_pid = -1;
+                    rescue_restart_at = mono_sec() + 1.0;
+                }
+            } else if (rescue_restart_at > 0.0 && mono_sec() >= rescue_restart_at) {
+                rescue_restart_at = 0.0;
+                if (access("/usr/local/bin/zlink-rescue", X_OK) == 0) {
+                    rescue_pid = run_bg_env("zlink-rescue", "/usr/local/bin/zlink-rescue",
+                                            "/tmp/sp/log/zlink-rescue-stdout.log", envp);
+                }
             }
         }
 
@@ -1277,12 +1566,15 @@ int main(void) {
                 }
             }
             unlink("/tmp/sp/fault.cmd");
+            rc_service_t *lsvc = g_rc_active ? rc_find_service(&g_rc, "Launcher") : NULL;
             if (strcmp(fbuf, "kill_launcher") == 0) {
                 if (launcher_pid > 0) {
                     kill(launcher_pid, SIGKILL);
                     int kst = 0;
                     waitpid(launcher_pid, &kst, 0);
                     launcher_pid = -1;
+                    g_launcher_pid = -1;
+                    if (lsvc) { lsvc->pid = -1; lsvc->restart_at = 0.0; }
                 }
                 logmsg("[qinit] FAULT kill_launcher\n");
             } else if (strcmp(fbuf, "restart_launcher") == 0) {
@@ -1291,10 +1583,17 @@ int main(void) {
                     int kst = 0;
                     waitpid(launcher_pid, &kst, 0);
                     launcher_pid = -1;
+                    g_launcher_pid = -1;
+                    if (lsvc) { lsvc->pid = -1; lsvc->restart_at = 0.0; }
                 }
-                chdir("/application");
-                launcher_pid = run_bg_env("Launcher", "/application/bin/Launcher",
-                                          "/tmp/sp/log/launcher.log", launcher_envp);
+                if (g_rc_active) {
+                    launcher_pid = rc_start_service("Launcher");
+                } else {
+                    chdir("/application");
+                    launcher_pid = run_bg_env("Launcher", "/application/bin/Launcher",
+                                              "/tmp/sp/log/launcher.log", launcher_envp);
+                    g_launcher_pid = launcher_pid;
+                }
                 logmsg("[qinit] FAULT restart_launcher\n");
             } else if (strcmp(fbuf, "crash_loop") == 0) {
                 if (launcher_pid > 0) {
@@ -1302,12 +1601,19 @@ int main(void) {
                     int kst = 0;
                     waitpid(launcher_pid, &kst, 0);
                     launcher_pid = -1;
+                    g_launcher_pid = -1;
+                    if (lsvc) { lsvc->pid = -1; lsvc->restart_at = 0.0; }
                 }
                 mkdir_parents("/media/flash/userdata/zlink");
                 write_text_file("/media/flash/userdata/zlink/.boot_strikes", "3\n");
-                chdir("/application");
-                launcher_pid = run_bg_env("Launcher", "/application/bin/Launcher",
-                                          "/tmp/sp/log/launcher.log", launcher_envp);
+                if (g_rc_active) {
+                    launcher_pid = rc_start_service("Launcher");
+                } else {
+                    chdir("/application");
+                    launcher_pid = run_bg_env("Launcher", "/application/bin/Launcher",
+                                              "/tmp/sp/log/launcher.log", launcher_envp);
+                    g_launcher_pid = launcher_pid;
+                }
                 logmsg("[qinit] FAULT crash_loop\n");
             } else if (fbuf[0]) {
                 char fb[160];
@@ -1316,7 +1622,7 @@ int main(void) {
             }
         }
 
-        if (launcher_pid > 0) {
+        if (!g_rc_active && launcher_pid > 0) {
             int st = 0;
             pid_t r = waitpid(launcher_pid, &st, WNOHANG);
             if (r == launcher_pid) {
@@ -1334,6 +1640,7 @@ int main(void) {
                     close(mf);
                 }
                 launcher_pid = -1;
+                g_launcher_pid = -1;
             }
         }
         if (ui_pid > 0) {
@@ -1344,8 +1651,13 @@ int main(void) {
                 snprintf(fb, sizeof fb, "[qinit] %s exited, fallback to Launcher\n", ui_name ? ui_name : "ui");
                 logmsg(fb);
                 start_all_services();
-                chdir("/application");
-                launcher_pid = run_bg_env("Launcher", "/application/bin/Launcher", "/tmp/sp/log/launcher.log", launcher_envp);
+                if (g_rc_active) {
+                    launcher_pid = rc_start_service("Launcher");
+                } else {
+                    chdir("/application");
+                    launcher_pid = run_bg_env("Launcher", "/application/bin/Launcher", "/tmp/sp/log/launcher.log", launcher_envp);
+                    g_launcher_pid = launcher_pid;
+                }
                 ui_pid = -1;
             }
         }

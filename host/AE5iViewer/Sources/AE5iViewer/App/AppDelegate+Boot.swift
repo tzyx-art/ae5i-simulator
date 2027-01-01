@@ -11,17 +11,16 @@ extension AppDelegate {
         let running = qemu.running || external
         stopButton?.isEnabled = qemu.running || external
         chooseBinButton?.isEnabled = !running && !overlayBuilding && !otaFlashing
-        factoryResetButton?.isEnabled = !overlayBuilding && !otaFlashing && SimPaths.isFullSimMode
         startButton?.isEnabled = !running && !overlayBuilding && !otaFlashing && firmwareReady
         startButton?.toolTip = startButton?.isEnabled == true ? "启动所选固件的 QEMU 模拟器" : "请先选择有效的 GEMINI 固件，并在关机状态点击"
-        if !firmwareReady && !overlayBuilding && firmwareLabel != nil && !SimPaths.isFullSimMode {
+        if !firmwareReady && !overlayBuilding && firmwareLabel != nil {
             firmwareLabel.stringValue = "固件：未选择"
         }
         if external {
             titleLabel?.stringValue = "外部 QEMU 查看模式"
             modeLabel?.stringValue = "模式：外部进程"
         } else if running {
-            modeLabel?.stringValue = SimPaths.isFullSimMode ? "平台：AE5i · 完全仿真 · 10950 可刷写" : "平台：AE5i · 固件直跑 · 实时"
+            modeLabel?.stringValue = "平台：AE5i · 完全仿真 · 10950 可刷写"
         } else {
             modeLabel?.stringValue = "平台：AE5i · Cortex-A9 单核"
         }
@@ -29,10 +28,6 @@ extension AppDelegate {
     }
 
     func refreshFullSimLabels() {
-        if SimPaths.isFullSimMode, let st = fullSimStore?.state {
-            let tag = st.source == "stock" ? "出厂原厂" : "已刷入 #\(st.flashCount)"
-            firmwareLabel?.stringValue = "\(tag) · \(st.software)"
-        }
         if let label = lanInfoLabel {
             let ip = FullSimFlashStore.localLANIPv4()
             let off = Int(ProcessInfo.processInfo.environment["AE5I_FWD_OFFSET"] ?? "") ?? 0
@@ -100,9 +95,7 @@ extension AppDelegate {
             control.start()
             monitorAliveAtStart = false
             refreshLaunchControls()
-            statusLabel.stringValue = SimPaths.isFullSimMode
-                ? "完全仿真已启动：支持 10950 / 10086 真刷机与回滚"
-                : "QEMU 已启动：AE5i 固件直跑 · \(bin.lastPathComponent)"
+            statusLabel.stringValue = "已启动：\(bin.lastPathComponent) · 支持 10950 / 10086 真刷机与持久 userdata"
             vlog("started qemu firmware=\(bin.lastPathComponent) initrd=\(initrd.path) fullSim=true")
         } catch {
             statusLabel.stringValue = "启动失败：\(error.localizedDescription)"
@@ -223,7 +216,7 @@ extension AppDelegate {
         }
     }
 
-    // MARK: - 完全仿真模式：虚拟 Bootloader 切包重启与恢复出厂
+    // MARK: - 虚拟 Bootloader 切包重启
 
     func handleOtaFlashTriggered(filename: String) {
         guard let store = fullSimStore else {
@@ -258,35 +251,6 @@ extension AppDelegate {
                     self.statusLabel?.stringValue = "虚拟 Bootloader 拒绝升级包：\(error.localizedDescription)（保留旧固件并重启）"
                     self.refreshLaunchControls()
                     self.startClicked()
-                }
-            }
-        }
-    }
-
-    @objc func factoryResetClicked(clearUserdata: Bool = true) {
-        guard SimPaths.isFullSimMode, let stockBin = SimPaths.bundledStockFirmware, let store = fullSimStore else { return }
-        guard !otaFlashing else { return }
-        otaFlashing = true
-        vlog("factory reset requested (clearUserdata=\(clearUserdata))")
-        statusLabel?.stringValue = "正在恢复出厂官方固件 SW.1.01.15…"
-        refreshLaunchControls()
-        stopClicked()
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            do {
-                let st = try store.factoryReset(stockBin: stockBin, clearUserdata: clearUserdata)
-                self.vlog("factory reset done version=\(st.software) sha256=\(st.sha256)")
-                DispatchQueue.main.async {
-                    self.refreshFullSimLabels()
-                    self.prepareFirmwareBIN(store.activeBinURL, autostart: true)
-                }
-            } catch {
-                self.vlog("factory reset failed: \(error.localizedDescription)")
-                DispatchQueue.main.async {
-                    self.otaFlashing = false
-                    self.statusLabel?.stringValue = "恢复出厂失败：\(error.localizedDescription)"
-                    self.refreshLaunchControls()
                 }
             }
         }

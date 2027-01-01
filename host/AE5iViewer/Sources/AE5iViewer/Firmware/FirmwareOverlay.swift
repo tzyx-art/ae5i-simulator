@@ -332,12 +332,6 @@ final class FirmwareOverlayBuilder {
             ensureParents("tmp/sp/bootanim.zpk", in: &manifest)
             manifest["tmp/sp/bootanim.zpk"] = Entry(path: "tmp/sp/bootanim.zpk", kind: boot.kind)
         }
-        // 8. 固件自身带 zlink UI 皮肤时，按旧模拟器约定激活（官方固件无此目录，不受影响）
-        if manifest["tmp/sp/usr/local/share/zlink-ui/assets.pack"] != nil {
-            manifest["tmp/sp/media/flash/userdata/.zlink-ui-active"] = Entry(
-                path: "tmp/sp/media/flash/userdata/.zlink-ui-active",
-                kind: .inlineFile(mode: 0o644, data: Data()))
-        }
 
         let out = workDir.appendingPathComponent("initramfs-from-firmware.cpio")
         fm.createFile(atPath: out.path, contents: nil)

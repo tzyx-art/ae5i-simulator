@@ -1,5 +1,5 @@
 #!/bin/bash
-# 打包纯模拟器 macOS APP + DMG（不内置任何固件应用层；用户运行时选择自己的 BIN）。
+# 打包纯模拟器 macOS APP + DMG（空壳模拟器，不内置任何固件；默认开启持久 userdata 与完全仿真 OTA/回滚）。
 # 控制/遥测通过串口 ttyAMA2（/tmp/ae5i-ser2.sock）完成，不注入 SSH，也不依赖 SSH 私钥。
 #
 # 外部依赖（因版权/体积不提交进仓库），通过环境变量提供：
@@ -10,8 +10,24 @@
 # 输出：dist/AE5i 模拟器.app 与 dist/AE5i-Simulator-macOS-arm64.dmg
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VM_DIR="${VM_DIR:-$ROOT/external/vm}"
-UTM_CONTENTS="${UTM_CONTENTS:-/Applications/UTM.app/Contents}"
+if [ -n "${VM_DIR:-}" ]; then
+  :
+elif [ -f "$ROOT/external/vm/zImage" ]; then
+  VM_DIR="$ROOT/external/vm"
+elif [ -f "/Applications/AE5i 模拟器.app/Contents/Resources/vm/zImage" ]; then
+  VM_DIR="/Applications/AE5i 模拟器.app/Contents/Resources/vm"
+else
+  VM_DIR="$ROOT/external/vm"
+fi
+if [ -n "${UTM_CONTENTS:-}" ]; then
+  :
+elif [ -d "/Applications/UTM.app/Contents/Frameworks/qemu-arm-softmmu.framework" ]; then
+  UTM_CONTENTS="/Applications/UTM.app/Contents"
+elif [ -d "/Applications/AE5i 模拟器.app/Contents/Frameworks/qemu-arm-softmmu.framework" ]; then
+  UTM_CONTENTS="/Applications/AE5i 模拟器.app/Contents"
+else
+  UTM_CONTENTS="/Applications/UTM.app/Contents"
+fi
 UNSQUASHFS="${UNSQUASHFS:-/opt/homebrew/bin/unsquashfs}"
 APP_NAME="AE5i 模拟器"
 BUILD="$ROOT/build"
@@ -28,7 +44,7 @@ ICON="$ROOT/assets/icon/AppIcon.icns"
 }
 [ -f "$ICON" ] || { echo "缺少图标: $ICON" >&2; exit 1; }
 
-echo "[1/6] 编译 guest 插件运行时（init + libae5i_sim_core + 插件 + triggers）"
+echo "[1/6] 编译 guest 插件运行时（init + libae5i_sim_core + libae5i_sim_ota_hook + 插件 + triggers）"
 "$ROOT/scripts/build_guest.sh"
 
 echo "[2/6] 编译 Swift Host（SwiftPM release）"
@@ -44,7 +60,7 @@ cp -a "$PLATFORM_SRC/." "$PLATFORM_STAGE/"
 rm -f "$PLATFORM_STAGE/bin/dropbear"
 rm -rf "$PLATFORM_STAGE/root"
 
-echo "[4/6] 组装 APP bundle（纯模拟器，无内置固件，无注入 SSH）"
+echo "[4/6] 组装 APP bundle（空壳模拟器，默认支持完全仿真，无内置固件，无注入 SSH）"
 FRAMEWORKS=(
   crypto.1.1 epoxy.0 ffi.8 gio-2.0.0 glib-2.0.0 gmodule-2.0.0 gobject-2.0.0
   gstapp-1.0.0 gstbase-1.0.0 gstreamer-1.0.0 iconv.2 intl.8 jpeg.62 opus.0

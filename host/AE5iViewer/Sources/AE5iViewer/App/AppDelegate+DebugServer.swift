@@ -89,7 +89,7 @@ extension AppDelegate {
             if let bin = selectedBIN { s["firmware"] = bin.lastPathComponent }
             s["firmwareOverlay"] = overlayInitrd?.path ?? ""
             s["overlayBuilding"] = overlayBuilding
-            s["fullSimMode"] = SimPaths.isFullSimMode
+            s["fullSimMode"] = true
             s["otaFlashing"] = otaFlashing
             s["lanIP"] = FullSimFlashStore.localLANIPv4()
             if let fs = fullSimStore?.state { s["flashState"] = fs.asDictionary }
@@ -130,7 +130,7 @@ extension AppDelegate {
                 "ok": true,
                 "service": "ae5i-simulator-debug",
                 "port": Int(debugServer.port),
-                "endpoints": ["/state", "/telemetry", "/logs", "/screenshot.png", "/flash_state", "POST /input", "POST /config", "POST /fault", "POST /factory_reset"]
+                "endpoints": ["/state", "/telemetry", "/logs", "/screenshot.png", "/flash_state", "POST /input", "POST /config", "POST /fault"]
             ])
         }
         if req.method == "GET" && (path == "/state" || path == "/status") {
@@ -206,7 +206,7 @@ extension AppDelegate {
             return DebugHTTPResponse.json(result)
         }
         if req.method == "GET" && path == "/flash_state" {
-            var body: [String: Any] = ["fullSimMode": SimPaths.isFullSimMode]
+            var body: [String: Any] = ["fullSimMode": true]
             let read: () -> Void = {
                 body["otaFlashing"] = self.otaFlashing
                 body["lanIP"] = FullSimFlashStore.localLANIPv4()
@@ -214,19 +214,6 @@ extension AppDelegate {
             }
             if Thread.isMainThread { read() } else { DispatchQueue.main.sync(execute: read) }
             return DebugHTTPResponse.json(body)
-        }
-        if req.method == "POST" && path == "/factory_reset" {
-            guard SimPaths.isFullSimMode else {
-                return DebugHTTPResponse.json(["ok": false, "error": "not in full-sim mode"], status: 400)
-            }
-            var clearUserdata = true
-            if let obj = try? JSONSerialization.jsonObject(with: req.body) as? [String: Any],
-               let c = obj["clear_userdata"] as? Bool {
-                clearUserdata = c
-            }
-            let kick: () -> Void = { [self] in self.factoryResetClicked(clearUserdata: clearUserdata) }
-            if Thread.isMainThread { kick() } else { DispatchQueue.main.sync(execute: kick) }
-            return DebugHTTPResponse.json(["ok": true, "clear_userdata": clearUserdata])
         }
         if req.method == "POST" && path == "/fault" {
             guard let obj = try? JSONSerialization.jsonObject(with: req.body) as? [String: Any],

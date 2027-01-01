@@ -66,7 +66,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var overlayBuilding = false
     var fullSimStore: FullSimFlashStore?
     var otaFlashing = false
-    var factoryResetButton: ClosureButton?
     var lanInfoLabel: NSTextField?
     var previewImages: [NSImage] = []
     var previewActive = false
@@ -207,15 +206,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let binPath = ProcessInfo.processInfo.environment["AE5I_FIRMWARE_BIN"], !binPath.isEmpty {
             vlog("auto prepare firmware \(binPath)")
             prepareFirmwareBIN(URL(fileURLWithPath: binPath))
-        } else if let stockBin = SimPaths.bundledStockFirmware {
+        } else if FileManager.default.fileExists(atPath: store.activeBinURL.path),
+                  (try? FirmwareOverlayBuilder.inspect(store.activeBinURL)) != nil {
             do {
-                let fs = try store.ensureInitialized(stockBin: stockBin)
-                vlog("full-sim initialized source=\(fs.source) version=\(fs.software) flashCount=\(fs.flashCount) dir=\(store.rootDir.path)")
+                let fs = try store.loadExisting()
+                vlog("resumed persisted firmware version=\(fs.software) flashCount=\(fs.flashCount) dir=\(store.rootDir.path)")
                 refreshFullSimLabels()
-                prepareFirmwareBIN(store.activeBinURL, autostart: true)
+                prepareFirmwareBIN(store.activeBinURL, autostart: ProcessInfo.processInfo.environment["AE5I_AUTOSTART"] == "1")
             } catch {
-                statusLabel.stringValue = "完全仿真初始化失败：\(error.localizedDescription)"
-                vlog("full-sim init failed: \(error.localizedDescription)")
+                vlog("failed to load flash state for active.bin: \(error.localizedDescription)")
             }
         } else if ProcessInfo.processInfo.environment["AE5I_AUTOSTART"] == "1" {
             vlog("autostart skipped: AE5I_FIRMWARE_BIN not set")

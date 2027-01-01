@@ -48,7 +48,7 @@ extension AppDelegate {
         let win = KeyWindow(contentRect: NSRect(x: 0, y: 0, width: WINDOW_W, height: WINDOW_H),
                             styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
                             backing: .buffered, defer: false)
-        win.title = SimPaths.isFullSimMode ? "AE5i 完全仿真模拟器" : "AE5i 模拟器"
+        win.title = "AE5i 模拟器"
         win.titleVisibility = .hidden
         win.titlebarAppearsTransparent = true
         if #available(macOS 11.0, *) { win.titlebarSeparatorStyle = .none }
@@ -82,10 +82,10 @@ extension AppDelegate {
 
         let logo = LogoView(frame: NSRect(x: 98, y: 11, width: 34, height: 34))
         hc.addSubview(logo)
-        titleLabel = glassLabel(SimPaths.isFullSimMode ? "AE5i 完全仿真" : "AE5i 模拟器", x: 142, y: 27, w: 190, h: 20,
+        titleLabel = glassLabel("AE5i 模拟器", x: 142, y: 27, w: 190, h: 20,
                                 font: glassFont(16, .bold, rounded: true), color: GlassColor.ink)
         hc.addSubview(titleLabel)
-        hc.addSubview(glassLabel(SimPaths.isFullSimMode ? "内置原厂固件 · 10950 真刷机回滚台架" : "高保真电摩仪表模拟器 · 硬件可插拔",
+        hc.addSubview(glassLabel("高保真电摩仪表模拟器 · 持久 userdata 与 OTA 闭环",
                                  x: 142, y: 11, w: 200, h: 14,
                                  font: glassFont(9.8, .medium), color: GlassColor.muted))
 
@@ -102,7 +102,7 @@ extension AppDelegate {
         hc.addSubview(tabControl)
 
         let headerChip = StatusChipView(
-            title: SimPaths.isFullSimMode ? "完全仿真 · 10950/10086 真刷机闭环" : "纯固件运行 · 串口 ttyAMA2 控制",
+            title: "完全仿真 · 10950/10086 真刷机闭环",
             dotColor: GlassColor.green
         )
         headerChip.frame = NSRect(x: 1024 - 16 - 262, y: 14, width: 262, height: 28)
@@ -295,40 +295,30 @@ extension AppDelegate {
 
         // ---- 卡片 1：固件与运行 ----
         do {
-            let h: CGFloat = SimPaths.isFullSimMode ? 174 : 156
+            let h: CGFloat = 174
             let (_, cv) = addCard(height: h)
             addHeader(cv, title: "固件与运行", symbol: "memorychip", tint: GlassColor.blue,
-                      right: SimPaths.isFullSimMode ? "完全仿真 · 内置原厂" : "GEMINI 固件", height: h)
+                      right: "完全仿真 · GEMINI 固件", height: h)
 
-            let wellY: CGFloat = SimPaths.isFullSimMode ? 100 : 82
+            let wellY: CGFloat = 100
             let firmwareWell = GlassWell(frame: NSRect(x: 12, y: wellY, width: 376, height: 34))
             firmwareWell.radius = 12
             cv.addSubview(firmwareWell)
             let docGlyph = GlyphView(symbol: "doc.text", tint: GlassColor.blue, pointSize: 10)
             docGlyph.frame = NSRect(x: 10, y: 9, width: 16, height: 16)
             firmwareWell.addSubview(docGlyph)
-            firmwareLabel = glassLabel(SimPaths.isFullSimMode ? "出厂原厂 · 初始化中…" : "固件：未选择", x: 30, y: 9, w: 242, h: 16,
+            firmwareLabel = glassLabel("固件：未选择", x: 30, y: 9, w: 242, h: 16,
                                        font: glassMono(9.4, .medium), color: GlassColor.ink2)
             firmwareLabel.lineBreakMode = .byTruncatingMiddle
             firmwareWell.addSubview(firmwareLabel)
 
-            if SimPaths.isFullSimMode {
-                let reset = ClosureButton(title: "恢复出厂", symbol: "arrow.counterclockwise", kind: .secondary, fontSize: 10.5) { [weak self] in
-                    self?.factoryResetClicked()
-                }
-                reset.frame = NSRect(x: 277, y: 4, width: 94, height: 26)
-                reset.toolTip = "将激活固件重置为内置官方 SW.1.01.15 并清空持久化 userdata"
-                factoryResetButton = reset
-                firmwareWell.addSubview(reset)
-            } else {
-                let choose = ClosureButton(title: "选择", symbol: "folder", kind: .secondary, fontSize: 11) { [weak self] in
-                    self?.chooseFirmwareClicked()
-                }
-                choose.frame = NSRect(x: 283, y: 4, width: 88, height: 26)
-                choose.toolTip = "选择并校验 GEMINI 固件 BIN（GEMINI 头 / 分区边界 / 大小）"
-                chooseBinButton = choose
-                firmwareWell.addSubview(choose)
+            let choose = ClosureButton(title: "选择", symbol: "folder", kind: .secondary, fontSize: 11) { [weak self] in
+                self?.chooseFirmwareClicked()
             }
+            choose.frame = NSRect(x: 283, y: 4, width: 88, height: 26)
+            choose.toolTip = "选择并校验 GEMINI 固件 BIN（GEMINI 头 / 分区边界 / 大小）"
+            chooseBinButton = choose
+            firmwareWell.addSubview(choose)
 
             let ip = FullSimFlashStore.localLANIPv4()
             let off = Int(ProcessInfo.processInfo.environment["AE5I_FWD_OFFSET"] ?? "") ?? 0
@@ -339,7 +329,7 @@ extension AppDelegate {
 
             cv.addSubview(glassLabel("模拟平台", x: pad, y: 53, w: 70, h: 16,
                                      font: glassFont(11, .medium), color: GlassColor.ink2))
-            cv.addSubview(glassLabel(SimPaths.isFullSimMode ? "AE5i · 9p 持久化 Flash · 虚拟 Bootloader" : "AE5i · Cortex-A9 单核 1 GHz · 固件直跑",
+            cv.addSubview(glassLabel("AE5i · 9p 持久化 Flash · 虚拟 Bootloader",
                                      x: 84, y: 53, w: 304, h: 16,
                                      font: glassFont(10.5, .medium), color: GlassColor.ink3))
 

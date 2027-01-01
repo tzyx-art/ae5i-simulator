@@ -94,6 +94,14 @@ final class FullSimFlashStore {
     }
 
     @discardableResult
+    func loadExisting() throws -> FullSimFlashState {
+        let data = try Data(contentsOf: stateFileURL)
+        let loaded = try JSONDecoder().decode(FullSimFlashState.self, from: data)
+        self.state = loaded
+        return loaded
+    }
+
+    @discardableResult
     func ensureInitialized(stockBin: URL) throws -> FullSimFlashState {
         let fm = FileManager.default
         try fm.createDirectory(at: rootDir, withIntermediateDirectories: true)

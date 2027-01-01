@@ -1,0 +1,311 @@
+#define _GNU_SOURCE
+#include "init_rc.h"
+
+#include <ctype.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+void rc_init_config(rc_config_t *cfg) {
+    memset(cfg, 0, sizeof(*cfg));
+    for (int i = 0; i < RC_MAX_SERVICES; ++i) {
+        cfg->services[i].pid = -1;
+    }
+}
+
+static int tokenize_line(const char *line, char out[][256], int max_toks) {
+    int n = 0;
+    const char *p = line;
+    while (*p && n < max_toks) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p || *p == '#') break;
+        char *dst = out[n];
+        int len = 0;
+        if (*p == '"' || *p == '\'') {
+            char q = *p++;
+            while (*p && *p != q && len < 255) {
+                if (*p == '\\' && q == '"' && p[1]) {
+                    p++;
+                }
+                dst[len++] = *p++;
+            }
+            if (*p == q) p++;
+        } else {
+            while (*p && !isspace((unsigned char)*p) && len < 255) {
+                if (*p == '\\' && p[1]) {
+                    p++;
+                }
+                dst[len++] = *p++;
+            }
+        }
+        dst[len] = '\0';
+        n++;
+    }
+    return n;
+}
+
+static void join_rest(const char *line, int skip_toks, char *out, size_t cap) {
+    const char *p = line;
+    for (int i = 0; i < skip_toks; ++i) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p || *p == '#') { out[0] = '\0'; return; }
+        if (*p == '"' || *p == '\'') {
+            char q = *p++;
+            while (*p && *p != q) {
+                if (*p == '\\' && q == '"' && p[1]) p++;
+                p++;
+            }
+            if (*p == q) p++;
+        } else {
+            while (*p && !isspace((unsigned char)*p)) {
+                if (*p == '\\' && p[1]) p++;
+                p++;
+            }
+        }
+    }
+    while (*p && isspace((unsigned char)*p)) p++;
+    size_t len = strlen(p);
+    while (len > 0 && isspace((unsigned char)p[len - 1])) len--;
+    if (len >= 2 && ((p[0] == '"' && p[len - 1] == '"') || (p[0] == '\'' && p[len - 1] == '\''))) {
+        p++;
+        len -= 2;
+    }
+    if (len >= cap) len = cap - 1;
+    memcpy(out, p, len);
+    out[len] = '\0';
+}
+
+rc_service_t *rc_find_service(rc_config_t *cfg, const char *name) {
+    for (int i = 0; i < cfg->nservices; ++i) {
+        if (strcmp(cfg->services[i].name, name) == 0) return &cfg->services[i];
+    }
+    return NULL;
+}
+
+const char *rc_get_prop(const rc_config_t *cfg, const char *key) {
+    for (int i = 0; i < cfg->nprops; ++i) {
+        if (strcmp(cfg->props[i].key, key) == 0) return cfg->props[i].val;
+    }
+    return NULL;
+}
+
+int rc_set_prop_val(rc_config_t *cfg, const char *key, const char *val) {
+    if (!key || !*key) return -1;
+    for (int i = 0; i < cfg->nprops; ++i) {
+        if (strcmp(cfg->props[i].key, key) == 0) {
+            if (strcmp(cfg->props[i].val, val) == 0) return 0;
+            snprintf(cfg->props[i].val, sizeof(cfg->props[i].val), "%s", val);
+            return 1;
+        }
+    }
+    if (cfg->nprops >= RC_MAX_PROPS) return -1;
+    snprintf(cfg->props[cfg->nprops].key, sizeof(cfg->props[0].key), "%s", key);
+    snprintf(cfg->props[cfg->nprops].val, sizeof(cfg->props[0].val), "%s", val);
+    cfg->nprops++;
+    return 1;
+}
+
+const char *rc_get_export(const rc_config_t *cfg, const char *key) {
+    for (int i = 0; i < cfg->nexports; ++i) {
+        if (strcmp(cfg->exports[i].key, key) == 0) return cfg->exports[i].val;
+    }
+    return NULL;
+}
+
+void rc_set_export(rc_config_t *cfg, const char *key, const char *val) {
+    if (!key || !*key) return;
+    for (int i = 0; i < cfg->nexports; ++i) {
+        if (strcmp(cfg->exports[i].key, key) == 0) {
+            snprintf(cfg->exports[i].val, sizeof(cfg->exports[i].val), "%s", val);
+            return;
+        }
+    }
+    if (cfg->nexports >= (int)(sizeof(cfg->exports) / sizeof(cfg->exports[0]))) return;
+    snprintf(cfg->exports[cfg->nexports].key, sizeof(cfg->exports[0].key), "%s", key);
+    snprintf(cfg->exports[cfg->nexports].val, sizeof(cfg->exports[0].val), "%s", val);
+    cfg->nexports++;
+}
+
+static rc_action_t *get_or_create_action(rc_config_t *cfg, rc_action_kind_t kind,
+                                         const char *name, const char *prop_val) {
+    for (int i = 0; i < cfg->nactions; ++i) {
+        rc_action_t *a = &cfg->actions[i];
+        if (a->kind == kind && strcmp(a->name, name) == 0 &&
+            strcmp(a->prop_val, prop_val ? prop_val : "") == 0) {
+            return a;
+        }
+    }
+    if (cfg->nactions >= RC_MAX_ACTIONS) return NULL;
+    rc_action_t *a = &cfg->actions[cfg->nactions++];
+    memset(a, 0, sizeof(*a));
+    a->kind = kind;
+    snprintf(a->name, sizeof(a->name), "%s", name);
+    snprintf(a->prop_val, sizeof(a->prop_val), "%s", prop_val ? prop_val : "");
+    return a;
+}
+
+static void record_service_env(rc_service_t *svc, const char *key, const char *val) {
+    if (!key || !*key) return;
+    for (int i = 0; i < svc->nenvs; ++i) {
+        if (strcmp(svc->envs[i].key, key) == 0) {
+            snprintf(svc->envs[i].val, sizeof(svc->envs[i].val), "%s", val);
+            return;
+        }
+    }
+    if (svc->nenvs >= RC_MAX_ENVS) return;
+    snprintf(svc->envs[svc->nenvs].key, sizeof(svc->envs[0].key), "%s", key);
+    snprintf(svc->envs[svc->nenvs].val, sizeof(svc->envs[0].val), "%s", val);
+    svc->nenvs++;
+}
+
+int rc_parse_text(rc_config_t *cfg, const char *text, const char *source_name, int depth) {
+    (void)source_name;
+    if (!cfg || !text || depth > 4) return -1;
+
+    enum { SEC_NONE = 0, SEC_SERVICE = 1, SEC_ACTION = 2 } sec = SEC_NONE;
+    rc_service_t *cur_svc = NULL;
+    rc_action_t *cur_act = NULL;
+    char pending_imports[RC_MAX_IMPORTS][128];
+    int n_pending = 0;
+
+    const char *p = text;
+    char line[1024];
+    while (*p) {
+        size_t len = 0;
+        while (*p && *p != '\n') {
+            if (*p != '\r' && len < sizeof(line) - 1) line[len++] = *p;
+            p++;
+        }
+        if (*p == '\n') p++;
+        line[len] = '\0';
+
+        char *s = line;
+        while (*s && isspace((unsigned char)*s)) s++;
+        if (!*s || *s == '#') continue;
+
+        char toks[RC_MAX_ARGS][256];
+        int nt = tokenize_line(s, toks, RC_MAX_ARGS);
+        if (nt <= 0) continue;
+
+        if (strcmp(toks[0], "import") == 0 && nt >= 2) {
+            if (cfg->nimports < RC_MAX_IMPORTS) {
+                snprintf(cfg->imports[cfg->nimports++], sizeof(cfg->imports[0]), "%s", toks[1]);
+            }
+            if (n_pending < RC_MAX_IMPORTS) {
+                snprintf(pending_imports[n_pending++], sizeof(pending_imports[0]), "%s", toks[1]);
+            }
+            continue;
+        }
+        if (strcmp(toks[0], "service") == 0 && nt >= 3) {
+            rc_service_t *existing = rc_find_service(cfg, toks[1]);
+            if (existing) {
+                cur_svc = existing;
+                memset(cur_svc->argv, 0, sizeof(cur_svc->argv));
+                cur_svc->argc = 0;
+                cur_svc->nenvs = 0;
+                cur_svc->cls[0] = '\0';
+                cur_svc->disabled = 0;
+                cur_svc->oneshot = 0;
+                cur_svc->console = 0;
+            } else if (cfg->nservices < RC_MAX_SERVICES) {
+                cur_svc = &cfg->services[cfg->nservices++];
+                memset(cur_svc, 0, sizeof(*cur_svc));
+                cur_svc->pid = -1;
+                snprintf(cur_svc->name, sizeof(cur_svc->name), "%s", toks[1]);
+                snprintf(cur_svc->logpath, sizeof(cur_svc->logpath), "/tmp/sp/log/%s.log", toks[1]);
+            } else {
+                cur_svc = NULL;
+            }
+            if (cur_svc) {
+                for (int i = 2; i < nt && cur_svc->argc < RC_MAX_ARGS - 1; ++i) {
+                    snprintf(cur_svc->argv[cur_svc->argc++], sizeof(cur_svc->argv[0]), "%s", toks[i]);
+                }
+            }
+            sec = SEC_SERVICE;
+            cur_act = NULL;
+            continue;
+        }
+        if (strcmp(toks[0], "on") == 0 && nt >= 2) {
+            const char *trig = toks[1];
+            if (strncmp(trig, "property:", 9) == 0) {
+                const char *spec = trig + 9;
+                const char *eq = strchr(spec, '=');
+                if (eq) {
+                    char pname[128];
+                    size_t plen = (size_t)(eq - spec);
+                    if (plen >= sizeof(pname)) plen = sizeof(pname) - 1;
+                    memcpy(pname, spec, plen);
+                    pname[plen] = '\0';
+                    cur_act = get_or_create_action(cfg, RC_ACT_PROPERTY, pname, eq + 1);
+                } else {
+                    cur_act = NULL;
+                }
+            } else {
+                cur_act = get_or_create_action(cfg, RC_ACT_TRIGGER, trig, "");
+            }
+            sec = SEC_ACTION;
+            cur_svc = NULL;
+            continue;
+        }
+
+        if (sec == SEC_SERVICE && cur_svc) {
+            if (strcmp(toks[0], "setenv") == 0 && nt >= 2) {
+                char val[512];
+                join_rest(s, 2, val, sizeof(val));
+                record_service_env(cur_svc, toks[1], val);
+            } else if (strcmp(toks[0], "class") == 0 && nt >= 2) {
+                snprintf(cur_svc->cls, sizeof(cur_svc->cls), "%s", toks[1]);
+            } else if (strcmp(toks[0], "disabled") == 0) {
+                cur_svc->disabled = 1;
+            } else if (strcmp(toks[0], "oneshot") == 0) {
+                cur_svc->oneshot = 1;
+            } else if (strcmp(toks[0], "console") == 0) {
+                cur_svc->console = 1;
+            }
+            /* user/group/ioprio/socket 等暂忽略 */
+        } else if (sec == SEC_ACTION && cur_act) {
+            if (cur_act->ncmds < RC_MAX_CMDS) {
+                rc_cmd_t *cmd = &cur_act->cmds[cur_act->ncmds++];
+                snprintf(cmd->verb, sizeof(cmd->verb), "%s", toks[0]);
+                cmd->argc = 0;
+                for (int i = 1; i < nt && cmd->argc < RC_MAX_ARGS; ++i) {
+                    snprintf(cmd->args[cmd->argc++], sizeof(cmd->args[0]), "%s", toks[i]);
+                }
+            }
+        }
+    }
+
+    for (int i = 0; i < n_pending; ++i) {
+        rc_load_file(cfg, pending_imports[i], depth + 1);
+    }
+    cfg->loaded = 1;
+    return 0;
+}
+
+int rc_load_file(rc_config_t *cfg, const char *path, int depth) {
+    if (!cfg || !path || depth > 4) return -1;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    size_t cap = 65536;
+    char *buf = malloc(cap);
+    if (!buf) { close(fd); return -1; }
+    size_t used = 0;
+    for (;;) {
+        if (used + 4096 >= cap) {
+            cap *= 2;
+            char *nb = realloc(buf, cap);
+            if (!nb) { free(buf); close(fd); return -1; }
+            buf = nb;
+        }
+        ssize_t n = read(fd, buf + used, cap - used - 1);
+        if (n <= 0) break;
+        used += (size_t)n;
+    }
+    close(fd);
+    buf[used] = '\0';
+    int r = rc_parse_text(cfg, buf, path, depth);
+    free(buf);
+    return r;
+}

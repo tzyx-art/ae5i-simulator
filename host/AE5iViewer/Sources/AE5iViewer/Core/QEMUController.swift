@@ -48,7 +48,7 @@ final class QEMUController {
                     "-serial", "file:\(CONSOLE_LOG)",
                     "-serial", "unix:/tmp/ae5i-ser1.sock,server=on,wait=off",
                     "-serial", "unix:/tmp/ae5i-ser2.sock,server=on,wait=off",
-                    // 转发 22(SSH)/10086(P2P)/10950(OTA)/18080(logd)；完全仿真版默认绑定 0.0.0.0 供真手机直连，
+                    // 转发 22(SSH)/10086(P2P)/10950(OTA)/18080(logd)；默认绑定 0.0.0.0 供真手机直连，
                     // 可通过 AE5I_FWD_BIND 与 AE5I_FWD_OFFSET=N 调整。
                     // 改用 virtio-net-device 替代板载 lan9118（PIO 寄存器搬运在 TCG 下仅 ~110 KB/s），
                     // 实测 128 MB OTA 刷机速度提升数十倍。

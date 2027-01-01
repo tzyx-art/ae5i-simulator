@@ -83,18 +83,6 @@ struct SimPaths {
         try? fm.createDirectory(at: d, withIntermediateDirectories: true)
         return d
     }
-    /// 完全仿真版内置官方原厂固件（空壳版返回 nil）。可通过 AE5I_FULL_SIM_STOCK_BIN 覆盖调试。
-    static var bundledStockFirmware: URL? {
-        if let v = envPath("AE5I_FULL_SIM_STOCK_BIN"), fm.fileExists(atPath: v) {
-            return URL(fileURLWithPath: v)
-        }
-        if let res = Bundle.main.resourceURL {
-            let p = res.appendingPathComponent("firmware/stock.bin")
-            if fm.fileExists(atPath: p.path) { return p }
-        }
-        return nil
-    }
-    static var isFullSimMode: Bool { bundledStockFirmware != nil }
     static var fullSimDir: URL {
         let d: URL
         if let v = envPath("AE5I_FULL_SIM_DIR") {
