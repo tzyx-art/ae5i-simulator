@@ -76,6 +76,17 @@ static void setup_binderfs(void) {
     }
 }
 
+/* 把非负秒数/毫秒数格式化为 1 位小数文本（如 5076.3）。
+ * 直接对 double 用 %.1f 会被 -Wformat-truncation 视为最多 312 字节（极端值），这里用整数运算定长，
+ * 既保留日志格式（first_frame ms=5076.3）又避免无谓的缓冲区放大。 */
+static void fmt_fixed1(char *dst, size_t cap, double v) {
+    if (!dst || cap == 0) return;
+    if (v < 0) v = 0;
+    if (v > 1e9) v = 1e9; /* 钳制，tenths 不会溢出 long long */
+    long long tenths = (long long)(v * 10.0 + 0.5);
+    snprintf(dst, cap, "%lld.%lld", tenths / 10, tenths % 10);
+}
+
 static const char *base_env[] = {
     "PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/bin:/usr/local/qt/bin:/application/bin",
     "HOME=/root",
@@ -135,20 +146,24 @@ static void set_env_kv(char *arr[], int *count, int max_count, const char *key, 
     size_t klen = strlen(key);
     for (int i = 0; i < *count; ++i) {
         if (strncmp(arr[i], key, klen) == 0 && arr[i][klen] == '=') {
-            size_t total = klen + 1 + strlen(val) + 1;
-            char *ns = malloc(total);
+            size_t vlen = strlen(val);
+            char *ns = malloc(klen + 1 + vlen + 1);
             if (!ns) return;
-            snprintf(ns, total, "%s=%s", key, val);
+            memcpy(ns, key, klen);
+            ns[klen] = '=';
+            memcpy(ns + klen + 1, val, vlen + 1);
             free(arr[i]);
             arr[i] = ns;
             return;
         }
     }
     if (*count >= max_count - 1) return;
-    size_t total = klen + 1 + strlen(val) + 1;
-    char *ns = malloc(total);
+    size_t vlen = strlen(val);
+    char *ns = malloc(klen + 1 + vlen + 1);
     if (!ns) return;
-    snprintf(ns, total, "%s=%s", key, val);
+    memcpy(ns, key, klen);
+    ns[klen] = '=';
+    memcpy(ns + klen + 1, val, vlen + 1);
     arr[(*count)++] = ns;
     arr[*count] = NULL;
 }
@@ -303,8 +318,8 @@ static const char *find_sim_netif(void) {
         struct dirent *de;
         while ((de = readdir(d)) != NULL) {
             if (de->d_name[0] == '.' || strcmp(de->d_name, "lo") == 0) continue;
-            char path[256];
-            snprintf(path, sizeof path, "/sys/class/net/%s/device/uevent", de->d_name);
+            char path[320];
+            snprintf(path, sizeof path, "/sys/class/net/%.200s/device/uevent", de->d_name);
             int fd = open(path, O_RDONLY);
             if (fd < 0) continue;
             char buf[512];
@@ -314,7 +329,7 @@ static const char *find_sim_netif(void) {
                 buf[n] = 0;
                 if (strstr(buf, "DRIVER=virtio_net")) {
                     static char ifname[64];
-                    snprintf(ifname, sizeof ifname, "%s", de->d_name);
+                    snprintf(ifname, sizeof ifname, "%.63s", de->d_name);
                     closedir(d);
                     return ifname;
                 }
@@ -900,7 +915,7 @@ static pid_t rc_start_service(const char *name) {
     if (svc->pid > 0) return svc->pid;
     if (svc->argc <= 0) return -1;
     if (access(svc->argv[0], X_OK) != 0) {
-        char msg[256];
+        char msg[512];
         snprintf(msg, sizeof(msg), "[qinit] rc start %s: missing %s\n", name, svc->argv[0]);
         logmsg(msg);
         return -1;
@@ -1079,7 +1094,7 @@ static void rc_reap_services(void) {
             for (int k = 1; k < svc->crash_count && delay < 8.0; ++k) delay *= 2.0;
             svc->restart_at = now + delay;
             char rb[224];
-            snprintf(rb, sizeof rb, "[qinit] %s restart in %.0fs (crash %d of 4)\n", svc->name, delay, svc->crash_count);
+            snprintf(rb, sizeof rb, "[qinit] %s restart in %ds (crash %d of 4)\n", svc->name, (int)(delay + 0.5), svc->crash_count);
             logmsg(rb);
         } else if (svc->restart_at > 0.0 && now >= svc->restart_at) {
             svc->restart_at = 0.0;
@@ -1093,8 +1108,9 @@ static void start_deferred_services(void) {
     if (g_rc_active) return;
     if (services_started) return;
     services_started = 1;
-    char b[128];
-    snprintf(b, sizeof b, "[qinit] deferred_start ms=%.1f\n", mono_sec() * 1000.0);
+    char b[160], msbuf[32];
+    fmt_fixed1(msbuf, sizeof msbuf, mono_sec() * 1000.0);
+    snprintf(b, sizeof b, "[qinit] deferred_start ms=%s\n", msbuf);
     logmsg(b);
     nice(5);
     run_bg("as_server", "/usr/local/bin/as_server", "/tmp/sp/log/as_server.log");
@@ -1166,24 +1182,24 @@ static void simctl_handle_line(int fd, char *line) {
     if (strncmp(line, "CTRL ", 5) == 0) {
         const char *payload = line + 5;
         char buf[2048];
-        snprintf(buf, sizeof buf, "%s\n", payload);
+        snprintf(buf, sizeof buf, "%.2046s\n", payload); /* 超长控制行按缓冲区上限截断 */
         simctl_write_atomic("/tmp/sp/controls", buf);
     } else if (strncmp(line, "KEY ", 4) == 0) {
         const char *payload = line + 4;
         char buf[2048];
-        snprintf(buf, sizeof buf, "%s\n", payload);
+        snprintf(buf, sizeof buf, "%.2046s\n", payload);
         simctl_write_atomic("/tmp/sp/ae5.key", buf);
     } else if (strncmp(line, "TRIGGER ", 8) == 0) {
         const char *payload = line + 8;
         char buf[1024];
-        snprintf(buf, sizeof buf, "%s\n", payload);
+        snprintf(buf, sizeof buf, "%.1022s\n", payload);
         simctl_write_atomic("/tmp/sp/trigger", buf);
     } else if (strncmp(line, "CFG ", 4) == 0) {
         /* CFG <plugin> key=value key=value ... -> {state_dir}/config/<plugin>.conf
          * 运行时硬件插件参数（控制器限速/相电流/母线电流/工作电压、电池化学体系/电压/容量等）。
          * 插件轮询配置文件，不需要重启固件。 */
         char buf[2048];
-        snprintf(buf, sizeof buf, "%s", line + 4);
+        snprintf(buf, sizeof buf, "%.2047s", line + 4);
         char *plugin = buf;
         char *sp = strchr(plugin, ' ');
         if (sp) {
@@ -1192,10 +1208,12 @@ static void simctl_handle_line(int fd, char *line) {
             for (const char *q = plugin; *q; q++) {
                 if (!((*q >= 'a' && *q <= 'z') || (*q >= '0' && *q <= '9') || *q == '_')) { ok = 0; break; }
             }
+            /* 插件名限长（配置文件名要拼进 /tmp/sp/config/<name>.conf，超长直接拒绝而不是截断成同名） */
+            if (ok && strlen(plugin) > 64) ok = 0;
             if (ok && *plugin && *sp) {
                 mkdir("/tmp/sp/config", 0755);
                 char path[256], tmp[280];
-                snprintf(path, sizeof path, "/tmp/sp/config/%s.conf", plugin);
+                snprintf(path, sizeof path, "/tmp/sp/config/%.64s.conf", plugin);
                 snprintf(tmp, sizeof tmp, "%s.tmp", path);
                 int cf = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
                 if (cf >= 0) {
@@ -1214,7 +1232,7 @@ static void simctl_handle_line(int fd, char *line) {
     } else if (strncmp(line, "FAULT ", 6) == 0) {
         const char *cmd = line + 6;
         char buf[128];
-        snprintf(buf, sizeof buf, "%s\n", cmd);
+        snprintf(buf, sizeof buf, "%.126s\n", cmd);
         simctl_write_atomic("/tmp/sp/fault.cmd", buf);
         simctl_send(fd, "FAULT_OK\n", 9);
     } else if (strcmp(line, "PING") == 0) {
@@ -1298,13 +1316,13 @@ static void spawn_simctl(void) {
                 if (pfd >= 0) close(pfd);
                 if (psz >= 1048576) {
                     char msg[200], logb[220];
-                    int mn = snprintf(msg, sizeof msg, "OTA_FLASH %s\n", fname);
-                    snprintf(logb, sizeof logb, "[qinit] OTA_FLASH %s (%lld bytes)\n", fname, (long long)psz);
+                    int mn = snprintf(msg, sizeof msg, "OTA_FLASH %.126s\n", fname);
+                    snprintf(logb, sizeof logb, "[qinit] OTA_FLASH %.126s (%lld bytes)\n", fname, (long long)psz);
                     logmsg(logb);
                     if (mn > 0) simctl_send(fd, msg, (size_t)mn);
                 } else {
-                    char logb[220];
-                    snprintf(logb, sizeof logb, "[qinit] OTA_FLASH ignored: %s missing/small (%lld)\n",
+                    char logb[280];
+                    snprintf(logb, sizeof logb, "[qinit] OTA_FLASH ignored: %.220s missing/small (%lld)\n",
                              ppath, (long long)psz);
                     logmsg(logb);
                 }
@@ -1537,8 +1555,9 @@ static int play_bootanim(void) {
     free(raw);
     free(file);
     if (fail) { logmsg("[qinit] bootanim failed\n"); return -1; }
-    char b[128];
-    snprintf(b, sizeof b, "[qinit] bootanim_done frames=%u ms=%.1f\n", nframes, elapsed * 1000.0);
+    char b[160], msbuf[32];
+    fmt_fixed1(msbuf, sizeof msbuf, elapsed * 1000.0);
+    snprintf(b, sizeof b, "[qinit] bootanim_done frames=%u ms=%s\n", nframes, msbuf);
     logmsg(b);
     return 0;
 }
@@ -1702,8 +1721,9 @@ static void spawn_fbprobe(void) {
             }
         }
         if (total > 0 && nz * 200 >= total * 3) { /* 1.5% 新出现的亮像素 */
-            char b[128];
-            snprintf(b, sizeof b, "[qinit] first_frame ms=%.1f nz=%d/%d\n", mono_sec() * 1000.0, nz, total);
+            char b[160], msbuf[32];
+            fmt_fixed1(msbuf, sizeof msbuf, mono_sec() * 1000.0);
+            snprintf(b, sizeof b, "[qinit] first_frame ms=%s nz=%d/%d\n", msbuf, nz, total);
             logmsg(b);
             if (defer_services && !deferred_started) {
                 deferred_started = 1;
@@ -1850,6 +1870,63 @@ static void copyfile(const char *src, const char *dst) {
     close(in); close(out);
 }
 
+/* 拷贝小文件到新目标（O_EXCL 不覆盖）；成功 0，失败 -1 并清掉半截文件。 */
+static int copy_new_file(const char *src, const char *dst) {
+    int in = open(src, O_RDONLY);
+    if (in < 0) return -1;
+    int out = open(dst, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (out < 0) { close(in); return -1; }
+    char buf[4096];
+    int ok = 0;
+    ssize_t n;
+    while ((n = read(in, buf, sizeof buf)) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out, buf + off, (size_t)(n - off));
+            if (w <= 0) { ok = -1; break; }
+            off += w;
+        }
+        if (ok != 0) break;
+    }
+    if (n < 0) ok = -1;
+    close(in);
+    close(out);
+    if (ok != 0) unlink(dst);
+    return ok;
+}
+
+/* 出厂 NVM 默认夹具：真机 /media/flash/nvm 是独立持久分区，btlib.ini 等文件出厂/首次探测即存在；
+ * 模拟器的 nvm 每次启动是干净的 initramfs 目录，缺文件会让固件脚本误走“首次探测”分支
+ * （chipcheck 在 QEMU 里读不到 GPIO/串口会返回 RG450，AE5i 的 BW2231/8733BS 就被选成 8821cs）。
+ * 因此在跑 init.rc 前，把 platform 的 etc/ae5i-sim/nvm/ 下默认文件拷进 /tmp/sp/media/flash/nvm（已存在不覆盖）。 */
+static void seed_nvm_defaults(void) {
+    const char *srcdir = "/etc/ae5i-sim/nvm";
+    const char *dstdir = "/tmp/sp/media/flash/nvm";
+    DIR *d = opendir(srcdir);
+    if (!d) return;
+    mkdir_parents(dstdir);
+    mkdir(dstdir, 0755);
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char sp[320], dp[320];
+        snprintf(sp, sizeof sp, "%.200s/%.100s", srcdir, de->d_name);
+        snprintf(dp, sizeof dp, "%.200s/%.100s", dstdir, de->d_name);
+        struct stat st;
+        if (stat(sp, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (access(dp, F_OK) == 0) continue; /* 已有 NVM 内容不覆盖 */
+        char lb[300];
+        if (copy_new_file(sp, dp) == 0) {
+            snprintf(lb, sizeof lb, "[qinit] nvm default seeded: %.100s -> %.100s\n", de->d_name, dstdir);
+            logmsg(lb);
+        } else {
+            snprintf(lb, sizeof lb, "[qinit] WARNING nvm default seed failed: %.100s\n", de->d_name);
+            logmsg(lb);
+        }
+    }
+    closedir(d);
+}
+
 int main(void) {
     mount("proc", "/proc", "proc", 0, NULL);
     mount("sysfs", "/sys", "sysfs", 0, NULL);
@@ -1870,6 +1947,7 @@ int main(void) {
            " net=virtio-net hw=sim-plugins skip=[sys_setup.sh,launcherAdj.sh,console,watchdog_pet,readbtchip]\n");
     mkdir("/tmp/sp", 0755); mkdir("/tmp/sp/config", 0755);
     mount_persistent_userdata();
+    seed_nvm_defaults(); /* 出厂 NVM 默认文件（btlib.ini 等）先就位，再跑固件 init.rc/脚本 */
 
     setup_binderfs();
     int chfd = open("/dev/chunkmem", O_RDWR | O_CREAT, 0666);
@@ -1980,8 +2058,9 @@ int main(void) {
     double t_logo = mono_sec();
     int logo_rc = play_bootanim();
     if (logo_rc != 0) logo_rc = draw_bootlogo();
-    char lb[128];
-    snprintf(lb, sizeof lb, "[qinit] bootlogo_done rc=%d ms=%.1f\n", logo_rc, mono_sec() * 1000.0 - t_logo * 1000.0);
+    char lb[160], msbuf[32];
+    fmt_fixed1(msbuf, sizeof msbuf, (mono_sec() - t_logo) * 1000.0);
+    snprintf(lb, sizeof lb, "[qinit] bootlogo_done rc=%d ms=%s\n", logo_rc, msbuf);
     logmsg(lb);
     capture_boot_reference();
     touch_file("/tmp/sp/bootanim.done");

@@ -141,6 +141,20 @@ sleep 45
 - 触发器按钮：`guest/plugins/<id>/manifest.json`
 - 构建列表：`guest/Makefile` 的 `PLUGINS`
 
+## 一键验证门禁（改运行时后先跑这一条）
+
+```bash
+./scripts/verify.sh            # 快速：构建 guest(零警告；-Werror=format-truncation) + 主机单测 + stock/v025/trigger-order 回归
+./scripts/verify.sh --full     # 完整：再跑毒包 poison 用例（约 +40s）
+./scripts/verify.sh --full --package  # 顺带重打 dist App/DMG
+./scripts/verify.sh --skip-build      # 跳过 guest 构建
+./scripts/verify.sh --skip-regression # 只跑主机单测（无 GUI 环境）
+```
+
+- 任一步失败即返回非 0，并在结尾汇总失败项与日志目录（默认 `/tmp/ae5i-regression`，含 `build_guest.log` / `host/run.log` / `boot_regression.log` / `*.console.log`）。
+- 构建阶段若出现任何 `warning:` 也判失败（目前 init 禁用 `-Wformat-truncation` 告警回归）。
+- 回归会启动/退出模拟器、独占 `/tmp/ae5i-*.sock`，请先退出手工打开的模拟器；需要正常 GUI 会话。
+
 ## 主机侧单测
 
 不依赖 QEMU/固件，可直接在 macOS/Linux 主机运行：

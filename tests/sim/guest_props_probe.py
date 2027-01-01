@@ -69,10 +69,18 @@ def main() -> int:
         f"echo PROBE_NW_START=$({GET} init.svc.nwserver)",
         # Launcher 进程环境直达检查：sdk_laterc/app_laterc 的 export 必须真的进了 service 环境
         # （不只靠 init 日志里的 applied 行）；/proc/<pid>/environ 是固件子进程实际看到的值。
-        "LP=$(pidof Launcher)",
+        # Launcher 可能刚好在重启：每次重新取 pid 并等 /proc/<pid>/environ 可读，避免抓到已退出进程
+        "i=0; while [ $i -lt 25 ]; do LP=$(pidof Launcher); [ -r /proc/$LP/environ ] && break; sleep 0.2; i=$((i+1)); done",
+        "echo PROBE_LP=$LP",
         "echo PROBE_ENV_PROJECT=$(tr '\\0' '\\n' < /proc/$LP/environ | grep -c '^SP_CONFIG_MODEL_GEMINI_PROJECT_CODE=AE5I$')",
         "echo PROBE_ENV_SDK=$(tr '\\0' '\\n' < /proc/$LP/environ | grep -c '^SP_CONFIG_MODEL_SDK_PUBLISH_VERSION=22\\.0\\.1\\.0\\.0\\.0\\.1\\.0$')",
         "echo PROBE_ENV_CFG=$(tr '\\0' '\\n' < /proc/$LP/environ | grep -c '^SP_CONFIG_MODEL_PLATFORM_CFG=cfmoto_8368_U_5_inch_cfg$')",
+        # NVM 出厂夹具：btlib.ini 必须是 AE5i 的 BW2231（否则脚本会按 chipcheck 的 RG450 分支加载错库）
+        "echo PROBE_BTINI=$(cat /media/flash/nvm/btlib.ini)",
+        f"i=0; while [ \"$({GET} init.svc.bluetooth_server)\" != running ] && [ $i -lt 25 ]; do sleep 0.2; i=$((i+1)); done",
+        f"echo PROBE_BT_SVC=$({GET} init.svc.bluetooth_server)",
+        "grep -q '/usr/local/lib/BW2231' /tmp/sp/log/bluetooth_server.log && echo PROBE_BT_LIB=yes || echo PROBE_BT_LIB=no",
+        "grep -q '/usr/local/lib/RG450' /tmp/sp/log/bluetooth_server.log && echo PROBE_BT_RG450=yes || echo PROBE_BT_RG450=no",
         "echo PROBE_END",
     ])
     s.sendall(script.encode() + b"\r")
@@ -89,6 +97,10 @@ def main() -> int:
         "PROBE_ENV_PROJECT": "1",  # Launcher /proc/<pid>/environ 含 sdk_laterc export 的 PROJECT_CODE
         "PROBE_ENV_SDK": "1",
         "PROBE_ENV_CFG": "1",
+        "PROBE_BTINI": "/usr/local/lib/BW2231",
+        "PROBE_BT_SVC": "running",
+        "PROBE_BT_LIB": "yes",
+        "PROBE_BT_RG450": "no",
     }
     ok = True
     for k, want in expect.items():

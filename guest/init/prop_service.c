@@ -330,8 +330,8 @@ static int drain_client_slot(prop_service_t *ps, int idx) {
                     plog("bad prop_msg cmd=%u", msg.cmd);
                 }
                 /* __system_property_set send 后 poll(250ms) 等回包即认为成功；回 "ok" 让它立刻返回。
-                 * 客户端可能 send 完就关闭：用 MSG_NOSIGNAL（无则靠 accept 时的 SO_NOSIGPIPE / qinit
-                 * 已忽略 SIGPIPE），避免写已关闭连接触发 SIGPIPE。 */
+                 * 客户端可能 send 完就关闭：用 MSG_NOSIGNAL（macOS 靠 accept 时的 SO_NOSIGPIPE），
+                 * 避免写已关闭连接触发 SIGPIPE（qinit 不再全局忽略 SIGPIPE）。 */
                 const char ok[2] = { 'o', 'k' };
 #ifdef MSG_NOSIGNAL
                 if (send(c->fd, ok, 2, MSG_NOSIGNAL) < 0) {}

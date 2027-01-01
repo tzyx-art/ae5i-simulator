@@ -50,10 +50,23 @@ static rc_cmd_t *action_append_cmd(rc_config_t *cfg, rc_action_t *a) {
     return cmd;
 }
 
+/* 有界拷贝（刻意截断到 cap-1 并保证 NUL）。
+ * 这些字段（服务名、import 路径、日志摘要等）的容量本来就小于源 token 缓冲，截断是有意行为；
+ * 用显式拷贝替代 snprintf("%s")，让编译器不再为每次刻意截断报 -Wformat-truncation。 */
+static void rc_copy(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t len = strlen(src);
+    if (len >= cap) len = cap - 1;
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
 static void note_overflow(rc_config_t *cfg, const char *what, const char *detail) {
     cfg->overflow++;
     if (cfg->first_overflow[0] == '\0') {
-        snprintf(cfg->first_overflow, sizeof cfg->first_overflow, "%s %s", what, detail ? detail : "");
+        /* 只用于启动告警摘要：限制两段长度，避免无界 %s 截断 */
+        snprintf(cfg->first_overflow, sizeof cfg->first_overflow, "%.40s %.100s", what, detail ? detail : "");
     }
 }
 
@@ -138,7 +151,7 @@ int rc_set_prop_val(rc_config_t *cfg, const char *key, const char *val) {
     for (int i = 0; i < cfg->nprops; ++i) {
         if (strcmp(cfg->props[i].key, key) == 0) {
             if (strcmp(cfg->props[i].val, val) == 0) return 0;
-            snprintf(cfg->props[i].val, sizeof(cfg->props[i].val), "%s", val);
+            rc_copy(cfg->props[i].val, sizeof (cfg->props[i].val), val);
             return 1;
         }
     }
@@ -146,8 +159,8 @@ int rc_set_prop_val(rc_config_t *cfg, const char *key, const char *val) {
         note_overflow(cfg, "prop", key);
         return -1;
     }
-    snprintf(cfg->props[cfg->nprops].key, sizeof(cfg->props[0].key), "%s", key);
-    snprintf(cfg->props[cfg->nprops].val, sizeof(cfg->props[0].val), "%s", val);
+    rc_copy(cfg->props[cfg->nprops].key, sizeof (cfg->props[0].key), key);
+    rc_copy(cfg->props[cfg->nprops].val, sizeof (cfg->props[0].val), val);
     cfg->nprops++;
     return 1;
 }
@@ -163,7 +176,7 @@ int rc_set_export(rc_config_t *cfg, const char *key, const char *val) {
     if (!cfg || !key || !*key || !val) return -1;
     for (int i = 0; i < cfg->nexports; ++i) {
         if (strcmp(cfg->exports[i].key, key) == 0) {
-            snprintf(cfg->exports[i].val, sizeof(cfg->exports[i].val), "%s", val);
+            rc_copy(cfg->exports[i].val, sizeof (cfg->exports[i].val), val);
             return 0;
         }
     }
@@ -171,8 +184,8 @@ int rc_set_export(rc_config_t *cfg, const char *key, const char *val) {
         note_overflow(cfg, "export", key);
         return -1;
     }
-    snprintf(cfg->exports[cfg->nexports].key, sizeof(cfg->exports[0].key), "%s", key);
-    snprintf(cfg->exports[cfg->nexports].val, sizeof(cfg->exports[0].val), "%s", val);
+    rc_copy(cfg->exports[cfg->nexports].key, sizeof (cfg->exports[0].key), key);
+    rc_copy(cfg->exports[cfg->nexports].val, sizeof (cfg->exports[0].val), val);
     cfg->nexports++;
     return 0;
 }
@@ -193,8 +206,8 @@ static rc_action_t *get_or_create_action(rc_config_t *cfg, rc_action_kind_t kind
     rc_action_t *a = &cfg->actions[cfg->nactions++];
     memset(a, 0, sizeof(*a));
     a->kind = kind;
-    snprintf(a->name, sizeof(a->name), "%s", name);
-    snprintf(a->prop_val, sizeof(a->prop_val), "%s", prop_val ? prop_val : "");
+    rc_copy(a->name, sizeof (a->name), name);
+    rc_copy(a->prop_val, sizeof (a->prop_val), prop_val ? prop_val : "");
     a->cmds = NULL;
     a->ncmds = 0;
     a->cap = 0;
@@ -206,13 +219,13 @@ static void record_service_env(rc_service_t *svc, const char *key, const char *v
     if (!key || !*key) return;
     for (int i = 0; i < svc->nenvs; ++i) {
         if (strcmp(svc->envs[i].key, key) == 0) {
-            snprintf(svc->envs[i].val, sizeof(svc->envs[i].val), "%s", val);
+            rc_copy(svc->envs[i].val, sizeof (svc->envs[i].val), val);
             return;
         }
     }
     if (svc->nenvs >= RC_MAX_ENVS) return;
-    snprintf(svc->envs[svc->nenvs].key, sizeof(svc->envs[0].key), "%s", key);
-    snprintf(svc->envs[svc->nenvs].val, sizeof(svc->envs[0].val), "%s", val);
+    rc_copy(svc->envs[svc->nenvs].key, sizeof (svc->envs[0].key), key);
+    rc_copy(svc->envs[svc->nenvs].val, sizeof (svc->envs[0].val), val);
     svc->nenvs++;
 }
 
@@ -220,7 +233,7 @@ static void mark_unsupported(rc_service_t *svc, const char *opt) {
     if (!svc) return;
     svc->unsupported_opts++;
     if (svc->first_unsupported[0] == '\0') {
-        snprintf(svc->first_unsupported, sizeof svc->first_unsupported, "%s", opt);
+        rc_copy(svc->first_unsupported, sizeof svc->first_unsupported, opt);
     }
 }
 
@@ -255,12 +268,12 @@ int rc_parse_text(rc_config_t *cfg, const char *text, const char *source_name, i
 
         if (strcmp(toks[0], "import") == 0 && nt >= 2) {
             if (cfg->nimports < RC_MAX_IMPORTS) {
-                snprintf(cfg->imports[cfg->nimports++], sizeof(cfg->imports[0]), "%s", toks[1]);
+                rc_copy(cfg->imports[cfg->nimports++], sizeof (cfg->imports[0]), toks[1]);
             } else {
                 note_overflow(cfg, "import", toks[1]);
             }
             if (n_pending < RC_MAX_IMPORTS) {
-                snprintf(pending_imports[n_pending++], sizeof(pending_imports[0]), "%s", toks[1]);
+                rc_copy(pending_imports[n_pending++], sizeof (pending_imports[0]), toks[1]);
             }
             continue;
         }
@@ -282,8 +295,19 @@ int rc_parse_text(rc_config_t *cfg, const char *text, const char *source_name, i
                 cur_svc = &cfg->services[cfg->nservices++];
                 memset(cur_svc, 0, sizeof(*cur_svc));
                 cur_svc->pid = -1;
-                snprintf(cur_svc->name, sizeof(cur_svc->name), "%s", toks[1]);
-                snprintf(cur_svc->logpath, sizeof(cur_svc->logpath), "/tmp/sp/log/%s.log", toks[1]);
+                rc_copy(cur_svc->name, sizeof (cur_svc->name), toks[1]);
+                /* 用已截断到 63 字节的 service 名拼日志路径（前缀 + 名 + .log 必 < 128）。
+                 * 手写有界拷贝：源与目标同属 cfg 结构体，snprintf 会被 -Wrestrict 判定可能重叠。 */
+                {
+                    static const char kprefix[] = "/tmp/sp/log/";
+                    const size_t pn = sizeof kprefix - 1;
+                    size_t sn = strlen(cur_svc->name);
+                    const size_t maxsn = sizeof(cur_svc->logpath) - pn - 5;
+                    if (sn > maxsn) sn = maxsn;
+                    memcpy(cur_svc->logpath, kprefix, pn);
+                    memcpy(cur_svc->logpath + pn, cur_svc->name, sn);
+                    memcpy(cur_svc->logpath + pn + sn, ".log", 5);
+                }
             } else {
                 note_overflow(cfg, "service", toks[1]);
                 cur_svc = NULL;
@@ -292,7 +316,7 @@ int rc_parse_text(rc_config_t *cfg, const char *text, const char *source_name, i
                 /* Android init 对未写 class 的服务默认归入 "default" */
                 snprintf(cur_svc->cls, sizeof(cur_svc->cls), "default");
                 for (int i = 2; i < nt && cur_svc->argc < RC_MAX_ARGS - 1; ++i) {
-                    snprintf(cur_svc->argv[cur_svc->argc++], sizeof(cur_svc->argv[0]), "%s", toks[i]);
+                    rc_copy(cur_svc->argv[cur_svc->argc++], sizeof (cur_svc->argv[0]), toks[i]);
                 }
             }
             sec = SEC_SERVICE;
@@ -328,7 +352,7 @@ int rc_parse_text(rc_config_t *cfg, const char *text, const char *source_name, i
                 join_rest(s, 2, val, sizeof(val));
                 record_service_env(cur_svc, toks[1], val);
             } else if (strcmp(toks[0], "class") == 0 && nt >= 2) {
-                snprintf(cur_svc->cls, sizeof(cur_svc->cls), "%s", toks[1]);
+                rc_copy(cur_svc->cls, sizeof (cur_svc->cls), toks[1]);
             } else if (strcmp(toks[0], "disabled") == 0) {
                 cur_svc->disabled = 1;
             } else if (strcmp(toks[0], "oneshot") == 0) {
@@ -338,11 +362,11 @@ int rc_parse_text(rc_config_t *cfg, const char *text, const char *source_name, i
             } else if (strcmp(toks[0], "critical") == 0) {
                 cur_svc->critical = 1;
             } else if (strcmp(toks[0], "user") == 0 && nt >= 2) {
-                snprintf(cur_svc->user, sizeof(cur_svc->user), "%s", toks[1]);
+                rc_copy(cur_svc->user, sizeof (cur_svc->user), toks[1]);
                 /* 模拟器所有服务本来就以 root 运行：user/group root 与原厂等价，不算未仿真 */
                 if (strcmp(toks[1], "root") != 0) mark_unsupported(cur_svc, "user");
             } else if (strcmp(toks[0], "group") == 0 && nt >= 2) {
-                snprintf(cur_svc->group, sizeof(cur_svc->group), "%s", toks[1]);
+                rc_copy(cur_svc->group, sizeof (cur_svc->group), toks[1]);
                 if (strcmp(toks[1], "root") != 0) mark_unsupported(cur_svc, "group");
             } else if (strcmp(toks[0], "socket") == 0 || strcmp(toks[0], "onrestart") == 0 ||
                        strcmp(toks[0], "seclabel") == 0 || strcmp(toks[0], "capabilities") == 0 ||
@@ -357,9 +381,9 @@ int rc_parse_text(rc_config_t *cfg, const char *text, const char *source_name, i
         } else if (sec == SEC_ACTION && cur_act) {
             rc_cmd_t *cmd = action_append_cmd(cfg, cur_act);
             if (cmd) {
-                snprintf(cmd->verb, sizeof(cmd->verb), "%s", toks[0]);
+                rc_copy(cmd->verb, sizeof (cmd->verb), toks[0]);
                 for (int i = 1; i < nt && cmd->argc < RC_MAX_ARGS; ++i) {
-                    snprintf(cmd->args[cmd->argc++], sizeof(cmd->args[0]), "%s", toks[i]);
+                    rc_copy(cmd->args[cmd->argc++], sizeof (cmd->args[0]), toks[i]);
                 }
             }
         } else if (sec == SEC_ACTION && !cur_act) {
@@ -371,7 +395,7 @@ int rc_parse_text(rc_config_t *cfg, const char *text, const char *source_name, i
         if (rc_load_file(cfg, pending_imports[i], depth + 1) != 0) {
             cfg->missing_imports++;
             if (cfg->first_missing_import[0] == '\0') {
-                snprintf(cfg->first_missing_import, sizeof cfg->first_missing_import, "%s", pending_imports[i]);
+                rc_copy(cfg->first_missing_import, sizeof cfg->first_missing_import, pending_imports[i]);
             }
         }
     }

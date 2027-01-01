@@ -67,9 +67,12 @@ $(PLUGIN_DIR)/libae5i_sim_%.so: $(BUILD)/obj/%_plugin.o | $(PLUGIN_DIR)
 	$(LD) -shared -z defs -s -soname libae5i_sim_$*.so -o $@ \
 	  $(CRTBEGIN) $< $(CRTEND) $(SYS_LIBS)
 
+# -Werror=format-truncation：零告警后上闸，避免真实的截断 bug 被重新堆积的警告淹没
+# （确属有意的截断要用显式精度/有界拷贝，不要靠关警告）。
+INIT_CFLAGS := -O2 -Wall -Wextra -Werror=format-truncation -std=gnu11 -static
 $(INIT_BIN): init/init.c init/init_rc.c init/init_rc.h init/prop_area.c init/prop_area.h init/prop_service.c init/prop_service.h | $(BUILD)
 	mkdir -p $(dir $@)
-	$(CC) -O2 -Wall -Wextra -static -o $@ init/init.c init/init_rc.c init/prop_area.c init/prop_service.c
+	$(CC) $(INIT_CFLAGS) -o $@ init/init.c init/init_rc.c init/prop_area.c init/prop_service.c
 
 # 模板插件：不默认装进镜像，用于演示设备插件 ABI。
 EXAMPLE_SO := $(BUILD)/example/libae5i_sim_example_sensor.so

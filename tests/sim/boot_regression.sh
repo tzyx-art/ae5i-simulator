@@ -72,6 +72,9 @@ run_case() {
   if grep -qE "rc exec .* failed" "$log" 2>/dev/null; then
     echo "  FAIL $name: rc exec failed in console: $(grep -m1 -E 'rc exec .* failed' "$log" | cut -c1-120)"; ok=0; FAIL=1
   fi
+  if [ "$name" = "v025" ] && grep -q "/usr/local/lib/RG450\|VERSION IS RG450" "$log" 2>/dev/null; then
+    echo "  FAIL $name: WiFi/BT chip branch fell back to RG450 (expected BW2231 from NVM fixture)"; ok=0; FAIL=1
+  fi
   if [ "$name" = "v025" ] && [ "${SKIP_GUEST_PROBE:-0}" != "1" ] && [ "$ok" = 1 ]; then
     if ! python3 "$ROOT/tests/sim/guest_props_probe.py"; then
       echo "  FAIL v025: guest property probe failed"; ok=0; FAIL=1
@@ -85,7 +88,7 @@ run_case() {
 
 LATERC_MARKERS=("rc laterc: parse /usr/local/sdkinfo.rc" "rc laterc: parse /application/appinfo.rc" "PROJECT_CODE=AE5I")
 run_case stock "$FW_STOCK" 40 "property service ready" "first_frame ms=" "${LATERC_MARKERS[@]}"
-run_case v025 "$FW_V025" 40 "property service ready" "first_frame ms=" "started p2ptoolserver" "started nwserver" "${LATERC_MARKERS[@]}"
+run_case v025 "$FW_V025" 40 "property service ready" "first_frame ms=" "started p2ptoolserver" "started nwserver" "nvm default seeded: btlib.ini" "started bluetooth_server" "/usr/local/lib/BW2231" "${LATERC_MARKERS[@]}"
 # synthetic init.rc：验证启动阶段 trigger 顺序与去重（经 AE5I_SIM_PLATFORM_DIR 以 platform 树覆盖 /init.rc）
 # 预期：late-init 内 trigger early-boot/boot 已执行 → qinit 外部序列跳过（各一条 skipped），
 #       固件运行期属性动作再 trigger boot 仍执行一次 → rc trigger boot 共 2 次。
