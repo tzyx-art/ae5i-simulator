@@ -124,21 +124,22 @@ const char *rc_get_export(const rc_config_t *cfg, const char *key) {
     return NULL;
 }
 
-void rc_set_export(rc_config_t *cfg, const char *key, const char *val) {
-    if (!key || !*key) return;
+int rc_set_export(rc_config_t *cfg, const char *key, const char *val) {
+    if (!cfg || !key || !*key || !val) return -1;
     for (int i = 0; i < cfg->nexports; ++i) {
         if (strcmp(cfg->exports[i].key, key) == 0) {
             snprintf(cfg->exports[i].val, sizeof(cfg->exports[i].val), "%s", val);
-            return;
+            return 0;
         }
     }
-    if (cfg->nexports >= (int)(sizeof(cfg->exports) / sizeof(cfg->exports[0]))) {
+    if (cfg->nexports >= RC_MAX_EXPORTS) {
         note_overflow(cfg, "export", key);
-        return;
+        return -1;
     }
     snprintf(cfg->exports[cfg->nexports].key, sizeof(cfg->exports[0].key), "%s", key);
     snprintf(cfg->exports[cfg->nexports].val, sizeof(cfg->exports[0].val), "%s", val);
     cfg->nexports++;
+    return 0;
 }
 
 static rc_action_t *get_or_create_action(rc_config_t *cfg, rc_action_kind_t kind,

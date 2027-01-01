@@ -130,10 +130,42 @@ static void test_laterc(void) {
     assert(rc_load_file(&cfg, "/definitely/not/exist.rc", 0) == -1);
 }
 
+/* 回归：init.gui.rc(16 export) + init.environ.rc(9 export) + LATERC 等 25+ 条 export 不能把表打满。
+ * 之前 exports 复用 RC_MAX_ENVS*2=24 槽位，导致 early-boot 的 export LATERC 被丢、laterc 全不加载。 */
+static void test_exports_capacity(void) {
+    static rc_config_t cfg;
+    rc_init_config(&cfg);
+    char k[32];
+    for (int i = 0; i < 25; ++i) {
+        snprintf(k, sizeof k, "EXP_%02d", i);
+        assert(rc_set_export(&cfg, k, "v") == 0);
+    }
+    assert(rc_set_export(&cfg, "LATERC", "/usr/local/sdkinfo.rc") == 0);
+    assert(strcmp(rc_get_export(&cfg, "LATERC"), "/usr/local/sdkinfo.rc") == 0);
+    /* 已存在 key 的更新不计新槽位 */
+    assert(rc_set_export(&cfg, "LATERC", "/application/appinfo.rc") == 0);
+    assert(strcmp(rc_get_export(&cfg, "LATERC"), "/application/appinfo.rc") == 0);
+    for (int i = 25; i < 127; ++i) {
+        snprintf(k, sizeof k, "EXP_%03d", i);
+        assert(rc_set_export(&cfg, k, "v") == 0);
+    }
+    assert(rc_set_export(&cfg, "OVERFLOW_KEY", "v") == -1);
+    assert(cfg.overflow > 0 && cfg.first_overflow[0] != '\0');
+
+    /* 真实形态：on early-boot 里 export LATERC 后 trigger sdk_laterc */
+    static rc_config_t cfg2;
+    rc_init_config(&cfg2);
+    const char *text = "on early-boot\n    export LATERC /usr/local/sdkinfo.rc\n    trigger sdk_laterc\n";
+    assert(rc_parse_text(&cfg2, text, "init.rc", 0) == 0);
+    assert(rc_set_export(&cfg2, "LATERC", "/usr/local/sdkinfo.rc") == 0);
+    assert(strcmp(rc_get_export(&cfg2, "LATERC"), "/usr/local/sdkinfo.rc") == 0);
+}
+
 int main(void) {
     test_sample();
     test_overflow();
     test_laterc();
+    test_exports_capacity();
     printf("test_init_rc: OK\n");
     return 0;
 }

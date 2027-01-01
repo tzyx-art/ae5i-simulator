@@ -149,4 +149,12 @@ sleep 45
 tests/host/run.sh
 ```
 
-覆盖：属性区 trie 与固件 libcutils 查找算法一致性（含跨进程 mmap 可见性、参考实现交叉验证）、属性服务语义（ro 只写一次 / persist 落盘恢复 / ctl.start|stop / 命名校验 / 容量溢出）、init.rc 解析器（service 选项、默认 class、property 通配、`${prop}`、laterc 语法、溢出告警）。
+覆盖：属性区 trie 与固件 libcutils 查找算法一致性（含跨进程 mmap 可见性、参考实现交叉验证）、属性服务语义（ro 只写一次 / persist 落盘恢复 / ctl.start|stop / 命名校验 / 容量溢出）、init.rc 解析器（service 选项、默认 class、property 通配、`${prop}`、laterc 语法、export 容量、溢出告警）。
+
+模拟器级回归（需要已构建的 App 与固件 BIN，会启动/退出模拟器）：
+
+```bash
+tests/sim/boot_regression.sh
+```
+
+覆盖：stock / v0.25 / 毒包启动、`sdk_laterc/app_laterc` 加载与 `SP_CONFIG_MODEL_GEMINI_PROJECT_CODE=AE5I`、毒包 `open #2 -> POISON` + 4 次退避重启后 `Launcher crash loop disabled`；v0.25 用例还会用 guest 内固件自带的 `getprop/setprop` 跑 `tests/sim/guest_props_probe.py`（跨进程读写、ro 只写一次、`ctl.stop/start` 与 `init.svc.*` 状态）。

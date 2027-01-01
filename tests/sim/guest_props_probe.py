@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""在运行中的模拟器 guest 里，用固件自带的 getprop/setprop 验证属性服务（跨进程 / ro / ctl / init.svc）。
+
+前提：模拟器已启动且 ttyAMA1 调试 shell（/tmp/ae5i-ser1.sock）可用；由 tests/sim/boot_regression.sh 在 v0.25 用例中调用。
+退出码 0 全部通过，1 有失败。
+"""
+import re
+import socket
+import sys
+import time
+
+SER = "/tmp/ae5i-ser1.sock"
+LD = "LD_LIBRARY_PATH=/usr/local/lib:/lib:/usr/lib:/usr/local/qt/lib:/application/lib"
+GET = f"{LD} /usr/local/bin/getprop"
+SET = f"{LD} /usr/local/bin/setprop"
+
+
+def recv_until(s, pat, timeout):
+    buf = b""
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            d = s.recv(8192)
+            if not d:
+                break
+            buf += d
+            if re.search(pat.encode(), buf):
+                break
+        except socket.timeout:
+            continue
+    return buf.decode("utf-8", "replace")
+
+
+def main() -> int:
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(0.5)
+        s.connect(SER)
+    except OSError as e:
+        print(f"probe: cannot connect {SER}: {e}")
+        return 1
+    time.sleep(0.3)
+    try:
+        s.recv(8192)
+    except socket.timeout:
+        pass
+    # 关回显，输出才干净（避免命令本身被串口回显后误匹配）
+    s.sendall(b"stty -echo\r")
+    time.sleep(0.3)
+    try:
+        s.recv(8192)
+    except socket.timeout:
+        pass
+
+    script = "; ".join([
+        f"{SET} test.probe.alpha 123",
+        f"{SET} test.probe.alpha 456",
+        f"echo PROBE_A=$({GET} test.probe.alpha)",
+        f"echo PROBE_PLAT=$({GET} ro.platform.name)",
+        f"echo PROBE_NW0=$({GET} init.svc.nwserver)",
+        f"{SET} ro.start.Launcher 9",
+        f"echo PROBE_RO=$({GET} ro.start.Launcher)",
+        f"{SET} ctl.stop nwserver",
+        "sleep 0.5",
+        f"echo PROBE_NW_STOP=$({GET} init.svc.nwserver)",
+        f"{SET} ctl.start nwserver",
+        "sleep 0.5",
+        f"echo PROBE_NW_START=$({GET} init.svc.nwserver)",
+        "echo PROBE_END",
+    ])
+    s.sendall(script.encode() + b"\r")
+    out = recv_until(s, r"PROBE_END", 12.0)
+    s.close()
+
+    expect = {
+        "PROBE_A": "456",
+        "PROBE_PLAT": "gemini_disc",
+        "PROBE_NW0": "running",
+        "PROBE_RO": "1",          # ro.* 只写一次：setprop 请求被拒，值保持 1
+        "PROBE_NW_STOP": "stopped",
+        "PROBE_NW_START": "running",
+    }
+    ok = True
+    for k, want in expect.items():
+        m = re.search(rf"{k}=(\S+)", out)
+        got = m.group(1) if m else "<missing>"
+        status = "ok" if got == want else "FAIL"
+        if got != want:
+            ok = False
+        print(f"probe {k}: got={got} want={want} [{status}]")
+    if not ok:
+        print("---- raw output ----")
+        print(out[-1200:])
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

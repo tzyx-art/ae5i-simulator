@@ -17,6 +17,7 @@
 #define RC_MAX_ARGS       8
 #define RC_MAX_ENVS       12
 #define RC_MAX_PROPS      256
+#define RC_MAX_EXPORTS    128   /* export 表独立容量：init.gui.rc(16)+init.environ.rc(9)+LATERC 等远超 24 */
 #define RC_MAX_IMPORTS    16
 
 typedef struct {
@@ -76,7 +77,7 @@ typedef struct {
     int nservices;
     rc_action_t actions[RC_MAX_ACTIONS];
     int nactions;
-    rc_kv_t exports[RC_MAX_ENVS * 2];
+    rc_kv_t exports[RC_MAX_EXPORTS];
     int nexports;
     rc_kv_t props[RC_MAX_PROPS];
     int nprops;
@@ -98,7 +99,7 @@ rc_service_t *rc_find_service(rc_config_t *cfg, const char *name);
 const char *rc_get_prop(const rc_config_t *cfg, const char *key);
 int rc_set_prop_val(rc_config_t *cfg, const char *key, const char *val);
 const char *rc_get_export(const rc_config_t *cfg, const char *key);
-void rc_set_export(rc_config_t *cfg, const char *key, const char *val);
+int rc_set_export(rc_config_t *cfg, const char *key, const char *val); /* 0 成功；-1 容量满/非法 */
 
 /* 判断 on property: 动作是否匹配本次属性变化（精确或 "*" 通配）。 */
 int rc_action_matches_property(const rc_action_t *a, const char *name, const char *value);

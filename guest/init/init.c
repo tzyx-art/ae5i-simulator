@@ -37,6 +37,7 @@ static int ui_mode = 0; /* 0=原厂 Launcher（默认，WS 预加载库宿主）
 /* cmdline qcfcpsim=0 关闭；=1 忠实复现原厂驱动二次 open 毒 fd+oops；=2 兼容模式（所有 open 都可用，便于验证按键/车辆数据链路） */
 static int cfcp_sim = 1;
 static int early_launcher = 1; /* cmdline qearly=0 时等开机动画结束再起 Launcher，贴近实机首帧时序 */
+static uint32_t prop_area_size = PROP_AREA_DEFAULT_SIZE; /* 默认 0x5000 与原厂一致；cmdline qpropsize=<bytes> 可调试放大 */
 static int enable_carplay = 0; /* cmdline qcarplay=1 时拉起 zcarplayd（AirPlay 接收端 + MFi 就绪） */
 static int services_started = 0;
 
@@ -196,7 +197,7 @@ static void load_laterc_file(const char *path) {
         char *e = val + strlen(val);
         while (e > val && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r')) *--e = 0;
         if (*key && *val) {
-            rc_set_export(&g_rc, key, val);
+            (void)rc_set_export(&g_rc, key, val);
             set_env_kv(envp, &nenv, 128, key, val);
         }
     }
@@ -459,6 +460,11 @@ static void load_wait_scale(void) {
     if (p) { cfcp_sim = atoi(p + 9); if (cfcp_sim < 0) cfcp_sim = 0; if (cfcp_sim > 2) cfcp_sim = 2; }
     p = strstr(buf, "qearly=");
     if (p) early_launcher = atoi(p + 7) != 0;
+    p = strstr(buf, "qpropsize=");
+    if (p) {
+        long v = strtol(p + 10, NULL, 0);
+        if (v >= 0x1000 && v <= (long)PROP_AREA_MAX_SIZE) prop_area_size = (uint32_t)v;
+    }
 }
 
 static void qsleep(int ms) {
@@ -512,10 +518,13 @@ static void drain_prop_actions(void) {
     g_prop_act_draining = 0;
 }
 
+static int g_action_depth = 0; /* >0 表示正在执行某条 action 的命令（含 rc_start_service 触发的状态发布） */
+
+/* 属性变化只入队；drain 统一发生在最外层驱动点：rc_exec_trigger 返回时、主循环处理完属性 socket 后。
+ * 这样 action 里 setprop、rc_start_service 发布 init.svc.* 都不会在调用栈中途递归执行动作。 */
 static void on_property_changed(void *ud, const char *name, const char *value) {
     (void)ud;
     enqueue_prop_actions(name, value);
-    drain_prop_actions();
 }
 
 /* 把服务状态发布到 init.svc.<name>（原厂 init 行为；固件 libappframework/libexesvc 依赖它判断服务是否在跑）。 */
@@ -605,13 +614,28 @@ static void expand_props(const char *in, char *out, size_t cap) {
     out[o] = '\0';
 }
 
-/* 执行 rc 的 exec 命令并限时（原厂 init 是同步等 exec 子进程退出；模拟器加 5s 上限防止固件硬件工具卡死）。 */
+/* 执行 rc 的 exec 命令并限时（原厂 init 是同步等 exec 子进程退出；模拟器加 5s 上限防止固件硬件工具卡死）。
+ * 与原厂一致：按固件 init 的全局 envp（on init 的 export：PATH/LD_LIBRARY_PATH 等）执行，
+ * bare command（如 `exec mdev -s`）靠 PATH 查找；child 环境去掉模拟器插桩的 LD_PRELOAD。 */
 static int run_cmd_timeout(char *const argv[], int timeout_ms) {
     pid_t p = fork();
     if (p == 0) {
         int nfd = open("/dev/null", O_RDONLY);
         if (nfd >= 0) { dup2(nfd, 0); if (nfd > 0) close(nfd); }
-        execv(argv[0], argv);
+        static char *child_env[160];
+        int ce = 0;
+        for (int i = 0; envp[i] && ce < 159; ++i) {
+            if (strncmp(envp[i], "LD_PRELOAD=", 11) == 0) continue;
+            child_env[ce++] = envp[i];
+        }
+        child_env[ce] = NULL;
+        for (int i = 0; i < ce; ++i) {
+            if (strncmp(child_env[i], "PATH=", 5) == 0) {
+                setenv("PATH", child_env[i] + 5, 1);
+                break;
+            }
+        }
+        execvpe(argv[0], argv, child_env);
         dprintf(2, "[qinit] rc exec %s failed: %s\n", argv[0], strerror(errno));
         _exit(127);
     }
@@ -655,6 +679,7 @@ static void rc_write_sysfs(const char *path, const char *data) {
 
 static void rc_run_action_cmds(rc_action_t *act) {
     if (!act) return;
+    g_action_depth++;
     for (int i = 0; i < act->ncmds; ++i) {
         rc_cmd_t *cmd = &act->cmds[i];
         /* 参数先做 ${prop} 展开（不改写原始 cmds，每次执行都按当前属性值重新展开） */
@@ -690,7 +715,11 @@ static void rc_run_action_cmds(rc_action_t *act) {
         } else if (strcmp(v, "trigger") == 0 && xc >= 1) {
             rc_exec_trigger(xargs[0]);
         } else if (strcmp(v, "export") == 0 && xc >= 2) {
-            rc_set_export(&g_rc, xargs[0], xargs[1]);
+            if (rc_set_export(&g_rc, xargs[0], xargs[1]) != 0) {
+                char ew[224];
+                snprintf(ew, sizeof ew, "[qinit] WARNING rc export overflow, dropped %s\n", xargs[0]);
+                logmsg(ew);
+            }
             if (strcmp(xargs[0], "LATERC") != 0) {
                 /* 平台显示边界：真机走 Qt directfb；QEMU 只有 /dev/fb0 + linuxfb，故忽略
                  * init.gui.rc 里 QT_QPA_PLATFORM=directfb 的覆盖（启动日志 platform-adapt 会写明）；
@@ -785,6 +814,7 @@ static void rc_run_action_cmds(rc_action_t *act) {
             rc_log_skip("unknown", detail);
         }
     }
+    g_action_depth--;
 }
 
 static void rc_exec_trigger(const char *trigger_name) {
@@ -812,6 +842,24 @@ static void rc_exec_trigger(const char *trigger_name) {
         rc_action_t *a = &g_rc.actions[i];
         if (a->kind == RC_ACT_TRIGGER && strcmp(a->name, trigger_name) == 0) {
             rc_run_action_cmds(a);
+        }
+    }
+    /* 最外层 trigger 返回前把本次（及级联）触发产生的 property 动作全部跑完 */
+    if (g_action_depth == 0) drain_prop_actions();
+    if (g_rc_active) {
+        if (strcmp(trigger_name, "sdk_laterc") == 0) {
+            const char *pc = get_env_kv(envp, nenv, "SP_CONFIG_MODEL_GEMINI_PROJECT_CODE");
+            const char *cv = get_env_kv(envp, nenv, "SP_CONFIG_MODEL_CUSTOMER_VERSION");
+            const char *bv = get_env_kv(envp, nenv, "SP_CONFIG_MODEL_SDK_PUBLISH_VERSION");
+            char eb[224];
+            snprintf(eb, sizeof eb, "[qinit] rc laterc: sdk_laterc applied PROJECT_CODE=%s CUSTOMER_VERSION=%s SDK=%s\n",
+                     pc ? pc : "<unset>", cv ? cv : "<unset>", bv ? bv : "<unset>");
+            logmsg(eb);
+        } else if (strcmp(trigger_name, "app_laterc") == 0) {
+            const char *pf = get_env_kv(envp, nenv, "SP_CONFIG_MODEL_PLATFORM_CFG");
+            char eb[224];
+            snprintf(eb, sizeof eb, "[qinit] rc laterc: app_laterc applied PLATFORM_CFG=%s\n", pf ? pf : "<unset>");
+            logmsg(eb);
         }
     }
 }
@@ -1013,8 +1061,14 @@ static void rc_reap_services(void) {
             if (svc->crash_count > 4) {
                 svc->restart_at = 0.0;
                 char cb[224];
-                snprintf(cb, sizeof cb, "[qinit] %s crashed %d times in 4min, disabled (crash loop)\n",
-                         svc->name, svc->crash_count);
+                if (strcmp(svc->name, "Launcher") == 0) {
+                    /* Host 用这个专属标记识别 Launcher crash loop（其它服务崩满不误报） */
+                    snprintf(cb, sizeof cb, "[qinit] Launcher crash loop disabled after %d crashes in 4min\n",
+                             svc->crash_count);
+                } else {
+                    snprintf(cb, sizeof cb, "[qinit] %s crash loop disabled after %d crashes in 4min\n",
+                             svc->name, svc->crash_count);
+                }
                 logmsg(cb);
                 continue;
             }
@@ -1691,7 +1745,14 @@ static pid_t run_bg(const char *name, const char *path, const char *logpath) {
  * /dev/__properties__ 由 qinit 按固件 libcutils 的 trie 布局现建（覆盖原 static __properties__.bin），
  * /dev/socket/property_service 按 prop_msg 协议接收固件进程的 setprop。 */
 static void setup_property_service(void) {
-    const uint32_t area_size = 0x20000; /* 128KB：原厂 20KB 对持久化属性偏紧，客户端按 fstat 自动适配 */
+    /* 默认与原厂 __system_property_area_init 一致：ftruncate 0x5000（data 0x4f80）。
+     * 仅调试需要更大容量时用 cmdline qpropsize=<bytes>（0x1000..0x40000）显式覆盖。 */
+    uint32_t area_size = prop_area_size;
+    if (area_size != PROP_AREA_DEFAULT_SIZE) {
+        char wb[160];
+        snprintf(wb, sizeof wb, "[qinit] WARNING property area size overridden: %u bytes (fw default 20480)\n", area_size);
+        logmsg(wb);
+    }
     if (prop_service_init(&g_prop, "/dev/__properties__", PROP_SOCKET_PATH, area_size,
                           on_ctl_request, on_property_changed, NULL) != 0) {
         logmsg("[qinit] FATAL-ish: property service init failed, firmware property calls will fail\n");
@@ -2109,6 +2170,7 @@ int main(void) {
             pf.revents = 0;
             (void)poll(&pf, 1, 100);
             prop_service_poll(&g_prop);
+            drain_prop_actions(); /* 属性 socket 触发的 ctl.start/stop 等会发布 init.svc.*，统一在此排空 */
         } else {
             usleep(100000);
         }

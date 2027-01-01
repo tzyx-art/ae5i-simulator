@@ -196,12 +196,22 @@ extension AppDelegate {
                 launcherExitCount = exits
                 vlog("launcher exit count=\(exits)")
             }
-            let loopDisabled = log.contains("disabled (crash loop)")
+            /* 只认 init 给 Launcher 打的专属标记（其它服务崩满不会误报 Launcher crash loop） */
+            let loopDisabled = log.contains("Launcher crash loop disabled")
             if loopDisabled != launcherCrashLoop {
                 launcherCrashLoop = loopDisabled
                 if loopDisabled { vlog("launcher crash loop disabled by init (4 crashes/4min)") }
             }
-            let dead = exits > 0
+            /* 以最近一次事件为准：exit 晚于最近一次 started Launcher 才算“当前已退出”，
+             * 避免瞬态崩溃重启成功后仍一直显示已退出 */
+            let lastExit = log.range(of: "Launcher exited", options: .backwards)?.lowerBound
+            let lastStart = log.range(of: "started Launcher", options: .backwards)?.lowerBound
+            let dead: Bool
+            if let le = lastExit {
+                dead = (lastStart == nil) || (le > lastStart!)
+            } else {
+                dead = false
+            }
             if dead != launcherDead {
                 launcherDead = dead
                 deadBanner.isHidden = !dead || tabControl.selectedIndex != 0
