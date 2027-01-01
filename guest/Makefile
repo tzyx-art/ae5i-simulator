@@ -27,6 +27,8 @@ CORE_SO := $(OUT)/usr/local/lib/libae5i_sim_core.so
 OTA_HOOK_SO := $(OUT)/usr/local/lib/libae5i_sim_ota_hook.so
 PLUGIN_DIR := $(OUT)/usr/local/lib/ae5i-sim/plugins
 INIT_BIN := $(OUT)/init
+# CFCP 驱动语义诊断/回归探针（动态链接目标 glibc，测试时 LD_PRELOAD 核心库走 cfcp 插件）
+PROBE_BIN := $(OUT)/usr/local/bin/cfcp_probe
 
 # 解耦的硬件域插件：每个 .so 独立模拟真实硬件/传感器/协议桥，可单独增删。
 PLUGINS := cfcp switches hall controller battery thermals abs_tcs tpms telemetry iphone_notify keyinject
@@ -37,12 +39,12 @@ MANIFESTS := $(wildcard plugins/*/manifest.json)
 
 all: guest
 
-guest: $(INIT_BIN) $(CORE_SO) $(OTA_HOOK_SO) $(PLUGIN_SOS) manifests
+guest: $(INIT_BIN) $(CORE_SO) $(OTA_HOOK_SO) $(PROBE_BIN) $(PLUGIN_SOS) manifests
 
 $(BUILD):
 	mkdir -p $(BUILD)/obj
 
-$(OUT)/usr/local/lib $(PLUGIN_DIR) $(OUT)/triggers:
+$(OUT)/usr/local/lib $(PLUGIN_DIR) $(OUT)/triggers $(OUT)/usr/local/bin:
 	mkdir -p $@
 
 $(BUILD)/obj/%.o: core/%.c include/ae5i_sim_plugin.h | $(BUILD)
@@ -74,6 +76,19 @@ INIT_CFLAGS := -O2 -Wall -Wextra -Werror=format-truncation -std=gnu11 -static
 $(INIT_BIN): init/init.c init/init_rc.c init/init_rc.h init/prop_area.c init/prop_area.h init/prop_service.c init/prop_service.h | $(BUILD)
 	mkdir -p $(dir $@)
 	$(CC) $(INIT_CFLAGS) -o $@ init/init.c init/init_rc.c init/prop_area.c init/prop_service.c
+
+# cfcp_probe：必须动态链接（LD_PRELOAD 只对动态可执行文件生效），且只依赖目标 rootfs 的
+# glibc 2.30（不能链接交叉 gcc 自带的更新 glibc）。做法与插件一致：gcc 出 PIC 目标文件，
+# ld 用目标 rootfs 的 libc.so.6/libgcc_s.so.1 + gcc 的 crt 启动对象直接链接。
+$(BUILD)/obj/cfcp_probe.o: probes/cfcp_probe.c | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(PROBE_BIN): $(BUILD)/obj/cfcp_probe.o | $(OUT)/usr/local/bin
+	$(LD) -dynamic-linker /lib/ld-linux-armhf.so.3 -o $@ \
+	  $$($(CC) -print-file-name=crt1.o) $$($(CC) -print-file-name=crti.o) \
+	  $$($(CC) -print-file-name=crtbegin.o) $< $$($(CC) -print-file-name=crtend.o) \
+	  $$($(CC) -print-file-name=crtn.o) \
+	  $(SYSROOT)/libc.so.6 $(SYSROOT)/libgcc_s.so.1
 
 # 模板插件：不默认装进镜像，用于演示设备插件 ABI。
 EXAMPLE_SO := $(BUILD)/example/libae5i_sim_example_sensor.so

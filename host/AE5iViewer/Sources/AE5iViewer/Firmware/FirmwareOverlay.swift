@@ -327,6 +327,11 @@ final class FirmwareOverlayBuilder {
                 addFileOverride(p, guestPath: "tmp/sp/usr/local/lib/ae5i-sim/plugins/" + p.lastPathComponent, manifest: &manifest)
             }
         }
+        // 模拟器自带 CFCP 诊断/回归探针（0x4566 语义）：runtime 构建产物里存在才注入
+        let runtimeCfcpProbe = runtimeDir.appendingPathComponent("usr/local/bin/cfcp_probe")
+        if fm.fileExists(atPath: runtimeCfcpProbe.path) {
+            addFileOverride(runtimeCfcpProbe, guestPath: "tmp/sp/usr/local/bin/cfcp_probe", manifest: &manifest)
+        }
         // 7. 开机动画使用固件自带 bootanim.zpk（若存在）
         if let boot = manifest["tmp/sp/application/assets/bootanim.zpk"] {
             ensureParents("tmp/sp/bootanim.zpk", in: &manifest)

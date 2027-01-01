@@ -271,8 +271,8 @@ static int path_matches(const char *pattern, const char *path) {
     return strcmp(pattern, path) == 0;
 }
 
-static int plugin_disabled(const char *id) {
-    const char *list = getenv("AE5I_SIM_DISABLE");
+/* 逗号分隔的插件 id 列表里是否含 id（AE5I_SIM_DISABLE / AE5I_SIM_ONLY 共用）。 */
+static int plugin_list_has(const char *list, const char *id) {
     if (!list || !*list || !id) return 0;
     size_t idl = strlen(id);
     const char *p = list;
@@ -284,6 +284,17 @@ static int plugin_disabled(const char *id) {
         p = comma + 1;
     }
     return 0;
+}
+
+static int plugin_disabled(const char *id) {
+    return plugin_list_has(getenv("AE5I_SIM_DISABLE"), id);
+}
+
+/* AE5I_SIM_ONLY=id1,id2 白名单：只加载列出的插件（诊断/回归探针用，避免无关插件副作用）。 */
+static int plugin_not_allowed(const char *id) {
+    const char *only = getenv("AE5I_SIM_ONLY");
+    if (!only || !*only) return 0;
+    return !plugin_list_has(only, id);
 }
 
 static void register_plugin_from_handle(void *h, const char *file) {
@@ -308,6 +319,10 @@ static void register_plugin_from_handle(void *h, const char *file) {
     }
     if (!desc->id || plugin_disabled(desc->id)) {
         core_log("core", "%s: disabled by AE5I_SIM_DISABLE", file);
+        return;
+    }
+    if (plugin_not_allowed(desc->id)) {
+        core_log("core", "%s: skipped (AE5I_SIM_ONLY)", file);
         return;
     }
     loaded_plugin_t *lp = &g_plugins[g_nplugins++];

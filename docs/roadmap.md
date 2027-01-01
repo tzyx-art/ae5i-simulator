@@ -9,7 +9,7 @@
 - NVM 默认夹具按平台 profile 选择（`qnvm_profile=` / `appinfo.rc` `PLATFORM_CFG` 自动识别）。
 - 其余 `exec` 工具/脚本审计（`mdev -s`、`insmod_wifi_driver.sh`、`usb_*`、`volume_control`、`device_control`）。
 - qinit 在同步 `exec` / `msleep` / `wait` 等待期间继续服务属性 socket。
-- CFCP 小版本：active-open 引用计数与 close 语义、0x4512/0x4522/0x4532 TX、0x4545 毒 fd oops、0x4566（先 copy_from_user(0x208) 成功后同样写 private_data+9 → 毒 fd oops；失败 EFAULT 不碰 private_data）、0x4544 upgrade、未知 cmd 按原厂返回 0，host 单测 `test_cfcp`（refcount/open/ioctl 分类共用同一 inline 实现）。
+- CFCP 小版本：active-open 引用计数与 close 语义、0x4512/0x4522/0x4532 TX、0x4545 毒 fd oops、0x4566（先 copy_from_user(0x208) 成功后同样写 private_data+9 → 毒 fd oops；失败 EFAULT 不碰 private_data）、0x4544 upgrade、未知 cmd 按原厂返回 0，host 单测 `test_cfcp`（refcount/open/ioctl 分类共用同一 inline 实现）；`0x4566` 另有 guest 端到端探针 `/usr/local/bin/cfcp_probe` + `tests/sim/cfcp_probe.py`（主/毒 fd 的 EFAULT 与 SIGSEGV 路径，v025 回归内置，console 断言对应 cfcp 日志）。
 
 ## 明确推迟（Deferred）
 

@@ -81,6 +81,25 @@ run_case() {
     else
       echo "  PASS v025 guest property probe (getprop/setprop/ro/ctl/init.svc)"
     fi
+    # CFCP 0x4566 端到端：主 fd 合法缓冲=0 / 坏指针=EFAULT；毒 fd 坏指针=EFAULT 不 oops；
+    # 毒 fd 合法缓冲 → 复刻原厂 private_data NULL 写 → 进程 SIGSEGV（zsh/ash 退出码 139）。
+    if ! python3 "$ROOT/tests/sim/cfcp_probe.py"; then
+      echo "  FAIL v025: guest cfcp 0x4566 probe failed"; ok=0; FAIL=1
+    else
+      echo "  PASS v025 guest cfcp 0x4566 probe (EFAULT on bad ptr / oops on poison fd)"
+    fi
+    # 探针进程的 cfcp 插件日志写到 guest /dev/console，补抓一次 console 再断言对应日志标记
+    for pat in "ioctl primary 0x4566 copy ok -> private_data+9=1" \
+               "ioctl poison req=0x4566 (0x4566 copy ok)" \
+               "simulated kernel oops (SIGSEGV)"; do
+      n=0
+      while ! grep -q -- "$pat" "$log" 2>/dev/null && [ "$n" -lt 10 ]; do
+        sleep 0.2; n=$((n+1)); cp -f "$CONSOLE" "$log" 2>/dev/null || true
+      done
+      if ! grep -q -- "$pat" "$log" 2>/dev/null; then
+        echo "  FAIL v025: missing cfcp console marker: $pat"; ok=0; FAIL=1
+      fi
+    done
   fi
   [ "$ok" = 1 ] && echo "  PASS $name (${waited}s)"
   kill -9 "$app_pid" 2>/dev/null || true

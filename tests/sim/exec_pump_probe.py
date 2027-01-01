@@ -92,7 +92,7 @@ def main() -> int:
 
     # 等 sleep 结束、动作后续 setprop 完成（轮询 block_done，最多 6s）
     s.sendall((PRELUDE + "i=0; while [ \"$($GET test.block_done)\" != 1 ] && [ $i -lt 60 ]; do sleep 0.1; i=$((i+1)); done; echo DONE=$($GET test.block_done)\r").encode())
-    out3 = recv_until(s, rb"DONE=\d", 7.0)
+    out3 = recv_until(s, rb"DONE=\d+", 7.0)
     m2 = re.search(r"DONE=(\d+)", out3)
     done = m2.group(1) if m2 else "<missing>"
     print(f"exec-pump probe: test.block_done={done}")
