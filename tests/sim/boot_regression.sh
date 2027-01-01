@@ -91,7 +91,10 @@ run_case() {
     # 探针进程的 cfcp 插件日志写到 guest /dev/console，补抓一次 console 再断言对应日志标记
     for pat in "ioctl primary 0x4566 copy ok -> private_data+9=1" \
                "ioctl poison req=0x4566 (0x4566 copy ok)" \
-               "simulated kernel oops (SIGSEGV)"; do
+               "simulated kernel oops (SIGSEGV)" \
+               "ioctl primary TX(0x4512) arg=" \
+               "ioctl UPGRADE(0x4544) arg=" \
+               "unreadable -> EFAULT"; do
       n=0
       while ! grep -q -- "$pat" "$log" 2>/dev/null && [ "$n" -lt 10 ]; do
         sleep 0.2; n=$((n+1)); cp -f "$CONSOLE" "$log" 2>/dev/null || true

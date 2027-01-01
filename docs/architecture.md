@@ -41,7 +41,7 @@
 - 面板按键：`KEY seq key mode hold` → simctl 原子写 `/tmp/sp/ae5.key` → `keyinject` 注入 OEM QKey。
 - 物理输入（档位/灯光/刹车/油门百分比/Ready）：`CTRL throttle=.. brake=.. gear=.. drive_mode=.. ...` → `/tmp/sp/controls`。
 - 触发器：`TRIGGER seq <plugin> <trigger> [arg...]` → `/tmp/sp/trigger` → core 调 `plugin->on_trigger`。
-- 固件设备访问：Launcher 打开 `/dev/cfmoto_cfcp` → 核心按设备路径分发给 `cfcp` 插件；`cfcp` 从信号表取 `switch.* / hall.* / ctrl.* / battery.* / sensor.* / chassis.* / tpms.*` 拼帧。核心支持 `AE5I_SIM_ONLY=id1,id2` 白名单（只加载指定插件），供 `/usr/local/bin/cfcp_probe` 等诊断/回归探针使用；探针的 `0x4566` 语义（坏指针 EFAULT、毒 fd oops）由 `tests/sim/cfcp_probe.py` 在 v025 回归中端到端验证。
+- 固件设备访问：Launcher 打开 `/dev/cfmoto_cfcp` → 核心按设备路径分发给 `cfcp` 插件；`cfcp` 从信号表取 `switch.* / hall.* / ctrl.* / battery.* / sensor.* / chassis.* / tpms.*` 拼帧。核心支持 `AE5I_SIM_ONLY=id1,id2` 白名单（只加载指定插件），供 `/usr/local/bin/cfcp_probe` 等诊断/回归探针使用；探针的 `0x4566` 语义（坏指针 EFAULT、毒 fd oops）以及 TX(`0x4512/0x4522/0x4532`)/UPGRADE(`0x4544`) 的坏指针 EFAULT 由 `tests/sim/cfcp_probe.py` 在 v025 回归中端到端验证。`/usr/local/bin/cfcp_probe` 只在 runtime 目录含该文件时由 overlay 注入，`package_dmg.sh` 会把它从 dist App 的 `sim-runtime` 删掉（正式 App 不携带回归探针；回归用 `AE5I_SIM_RUNTIME_DIR=build/guest/rootfs` 注入）。
 
 ### 2.2 硬件模型（由用户操作驱动，假数据来自插件）
 ```

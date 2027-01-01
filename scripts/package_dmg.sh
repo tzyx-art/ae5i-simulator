@@ -95,6 +95,9 @@ if [ -d "$UTM_CONTENTS/Resources/qemu" ]; then
 fi
 # 模拟器运行时（guest init/插件/triggers）与平台文件（含插件默认配置）
 cp -a "$RUNTIME/." "$APP/Contents/Resources/sim-runtime/"
+# 正式 App 不夹带回归探针（/usr/local/bin/cfcp_probe 保留在 build/guest/rootfs，verify/boot_regression
+# 用 AE5I_SIM_RUNTIME_DIR 指向 build 运行时仍可注入；用户直接跑 App 资源里的运行时则不带探针）
+rm -f "$APP/Contents/Resources/sim-runtime/usr/local/bin/cfcp_probe"
 cp -a "$PLATFORM_STAGE/." "$APP/Contents/Resources/platform/"
 
 cp "$UNSQUASHFS" "$APP/Contents/Resources/tools/unsquashfs"

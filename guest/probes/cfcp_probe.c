@@ -13,6 +13,8 @@
  *   primary      单次 open（主 fd）：非法指针应 EFAULT，合法 0x208 缓冲应返回 0
  *   poison-bad   open 两次（第 2 个为毒 fd）：毒 fd 上非法指针（NULL 与非 NULL 坏地址）应 EFAULT 且进程存活
  *   poison-good  open 两次：毒 fd 上合法 0x208 缓冲 → 进程被 SIGSEGV 终止（shell 退出码 139）
+ *   tx-bad       TX(0x4512/0x4522) 传 NULL 与野指针 → -1/EFAULT（原厂 copy_from_user 失败），进程存活
+ *   upgrade-bad  UPGRADE(0x4544) 传 NULL/野指针 → -1/EFAULT；可读但帧头非法的 20 字节缓冲 → -1/EINVAL
  *
  * 退出码：0 全部符合预期；1 有断言不符；2 open 失败；3 poison-good 意外返回（未 oops）。
  */
@@ -115,16 +117,88 @@ static int mode_poison_good(void) {
     return 3;
 }
 
+static int mode_tx_bad(void) {
+    int fd = open_cfcp();
+    if (fd < 0) return 2;
+
+    errno = 0;
+    int r1 = ioctl(fd, 0x4512UL, NULL);
+    int e1 = errno;
+    printf("CFCP_PROBE_TX_NULL_RC=%d\n", r1);
+    printf("CFCP_PROBE_TX_NULL_ERRNO=%d\n", e1);
+    int ok1 = (r1 == -1 && e1 == EFAULT) ? 1 : 0;
+    printf("CFCP_PROBE_TX_NULL_BAD=%d\n", ok1);
+
+    errno = 0;
+    int r2 = ioctl(fd, 0x4512UL, (void *)(uintptr_t)0xdead0000UL);
+    int e2 = errno;
+    printf("CFCP_PROBE_TX_PTR_RC=%d\n", r2);
+    printf("CFCP_PROBE_TX_PTR_ERRNO=%d\n", e2);
+    int ok2 = (r2 == -1 && e2 == EFAULT) ? 1 : 0;
+    printf("CFCP_PROBE_TX_PTR_BAD=%d\n", ok2);
+
+    /* 同类 TX 的另一条命令码 0x4522：坏指针同样应 EFAULT 而非崩溃 */
+    errno = 0;
+    int r3 = ioctl(fd, 0x4522UL, (void *)(uintptr_t)0xdead0000UL);
+    int e3 = errno;
+    printf("CFCP_PROBE_TX4522_PTR_RC=%d\n", r3);
+    printf("CFCP_PROBE_TX4522_PTR_ERRNO=%d\n", e3);
+    int ok3 = (r3 == -1 && e3 == EFAULT) ? 1 : 0;
+    printf("CFCP_PROBE_TX4522_PTR_BAD=%d\n", ok3);
+
+    printf("CFCP_PROBE_TX_ALIVE=1\n");
+    close(fd);
+    return (ok1 && ok2 && ok3) ? 0 : 1;
+}
+
+static int mode_upgrade_bad(void) {
+    int fd = open_cfcp();
+    if (fd < 0) return 2;
+
+    errno = 0;
+    int r1 = ioctl(fd, 0x4544UL, NULL);
+    int e1 = errno;
+    printf("CFCP_PROBE_UP_NULL_RC=%d\n", r1);
+    printf("CFCP_PROBE_UP_NULL_ERRNO=%d\n", e1);
+    int ok1 = (r1 == -1 && e1 == EFAULT) ? 1 : 0;
+    printf("CFCP_PROBE_UP_NULL_BAD=%d\n", ok1);
+
+    errno = 0;
+    int r2 = ioctl(fd, 0x4544UL, (void *)(uintptr_t)0xdead0000UL);
+    int e2 = errno;
+    printf("CFCP_PROBE_UP_PTR_RC=%d\n", r2);
+    printf("CFCP_PROBE_UP_PTR_ERRNO=%d\n", e2);
+    int ok2 = (r2 == -1 && e2 == EFAULT) ? 1 : 0;
+    printf("CFCP_PROBE_UP_PTR_BAD=%d\n", ok2);
+
+    /* 可读但帧头不是 FE 5A AA A5 的 20 字节缓冲：可读性检查通过后走原校验 → EINVAL，不触发 ota.trigger */
+    unsigned char bad_frame[20];
+    memset(bad_frame, 0, sizeof bad_frame);
+    errno = 0;
+    int r3 = ioctl(fd, 0x4544UL, bad_frame);
+    int e3 = errno;
+    printf("CFCP_PROBE_UP_BADMARK_RC=%d\n", r3);
+    printf("CFCP_PROBE_UP_BADMARK_ERRNO=%d\n", e3);
+    int ok3 = (r3 == -1 && e3 == EINVAL) ? 1 : 0;
+    printf("CFCP_PROBE_UP_BADMARK=%d\n", ok3);
+
+    printf("CFCP_PROBE_UP_ALIVE=1\n");
+    close(fd);
+    return (ok1 && ok2 && ok3) ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     memset(g_copy_buf, 0, sizeof(g_copy_buf));
     if (argc != 2) {
-        printf("usage: %s <primary|poison-bad|poison-good>\n", argv[0]);
+        printf("usage: %s <primary|poison-bad|poison-good|tx-bad|upgrade-bad>\n", argv[0]);
         return 64;
     }
     if (strcmp(argv[1], "primary") == 0) return mode_primary();
     if (strcmp(argv[1], "poison-bad") == 0) return mode_poison_bad();
     if (strcmp(argv[1], "poison-good") == 0) return mode_poison_good();
+    if (strcmp(argv[1], "tx-bad") == 0) return mode_tx_bad();
+    if (strcmp(argv[1], "upgrade-bad") == 0) return mode_upgrade_bad();
     printf("unknown mode: %s\n", argv[1]);
     return 64;
 }

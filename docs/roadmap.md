@@ -9,7 +9,7 @@
 - NVM 默认夹具按平台 profile 选择（`qnvm_profile=` / `appinfo.rc` `PLATFORM_CFG` 自动识别）。
 - 其余 `exec` 工具/脚本审计（`mdev -s`、`insmod_wifi_driver.sh`、`usb_*`、`volume_control`、`device_control`）。
 - qinit 在同步 `exec` / `msleep` / `wait` 等待期间继续服务属性 socket。
-- CFCP 小版本：active-open 引用计数与 close 语义、0x4512/0x4522/0x4532 TX、0x4545 毒 fd oops、0x4566（先 copy_from_user(0x208) 成功后同样写 private_data+9 → 毒 fd oops；失败 EFAULT 不碰 private_data）、0x4544 upgrade、未知 cmd 按原厂返回 0，host 单测 `test_cfcp`（refcount/open/ioctl 分类共用同一 inline 实现）；`0x4566` 另有 guest 端到端探针 `/usr/local/bin/cfcp_probe` + `tests/sim/cfcp_probe.py`（主/毒 fd 的 EFAULT 与 SIGSEGV 路径，v025 回归内置，console 断言对应 cfcp 日志）。
+- CFCP 小版本：active-open 引用计数与 close 语义、0x4512/0x4522/0x4532 TX（用户缓冲先校验可读，NULL/野指针 → -EFAULT，模拟 copy_from_user）、0x4545 毒 fd oops、0x4566（先 copy_from_user(0x208) 成功后同样写 private_data+9 → 毒 fd oops；失败 EFAULT 不碰 private_data）、0x4544 upgrade（用户帧先校验可读 → 坏指针 EFAULT，可读但帧头/校验和非法 EINVAL）、未知 cmd 按原厂返回 0，host 单测 `test_cfcp`（refcount/open/ioctl 分类共用同一 inline 实现）；guest 端到端探针 `/usr/local/bin/cfcp_probe` + `tests/sim/cfcp_probe.py` 覆盖 `0x4566` 主/毒 fd 的 EFAULT 与 SIGSEGV 路径、`tx-bad`、`upgrade-bad`（v025 回归内置，正式 App 的 sim-runtime 不含该探针）。
 
 ## 明确推迟（Deferred）
 
@@ -26,6 +26,9 @@
 
 4. **CFCP 跨进程全局 refcount**  
    cfcp 插件随 `libae5i_sim_core.so` 注入，只加载在 Launcher 进程；`g_active_opens` 是进程内静态，和原厂驱动的内核全局 refcount 不同（其他服务走 `ota_hook` 的 cfcp 桩）。当前 poisons 固件场景（同一进程两次 open）不依赖跨进程；若要覆盖多进程并发 open/close 或非 Launcher 进程的 cfcp 访问，需要把 refcount/poison 状态放到 `/tmp/sp` 共享文件 + 锁，并评估其他服务进程接入的真实性。
+
+5. **NVM 持久化未建模**  
+   真机 `/media/flash/nvm` 是独立 yaffs2 持久分区；模拟器里它只是 initramfs（tmpfs）目录，qinit 每次启动从 `platform/etc/ae5i-sim/nvm/<profile>` 播种（已存在不覆盖）。因此固件对 NVM 的写入（回写 `btlib.ini`、`softap.conf`、`peer_devices.txt` 等）重启即失，也会让“首次探测分支写 NVM”永远走不到。若以后需要验证跨重启 NVM 行为，需像 userdata 一样给 `nvm` 挂 9p 宿主持久目录（保留已有的不覆盖，缺的再从夹具补），并增加关闭播种的开关。
 
 ## 不做
 

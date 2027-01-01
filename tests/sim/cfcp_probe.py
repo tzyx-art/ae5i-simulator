@@ -6,6 +6,8 @@
     （毒 fd 上同样 EFAULT、不 oops，进程存活）
   - 拷贝成功 + 毒 fd（同进程第二次 open，private_data=NULL）→ 复刻原厂 oops（进程被 SIGSEGV 终止）
   - 主 fd + 合法 0x208 缓冲 → 返回 0
+  - TX(0x4512/0x4522) 与 UPGRADE(0x4544) 传 NULL/野指针 → -1/EFAULT（原厂 copy_from_user 失败，
+    不能直接解引用导致插件所在进程 SIGSEGV）；UPGRADE 可读但帧头非法 → -1/EINVAL
 
 前提：由 tests/sim/boot_regression.sh 在 v025 用例中调用（模拟器已启动、ttyAMA1 调试 shell
 /tmp/ae5i-ser1.sock 可用）。探针进程用 LD_PRELOAD 加载 libae5i_sim_core.so 且 AE5I_SIM_ONLY=cfcp，
@@ -90,7 +92,8 @@ def main() -> int:
 
     # 0) 探针二进制必须已由 overlay 注入
     s.sendall(b"[ -x " + PROBE.encode() + b" ] && echo CFCP_PROBE_BIN=yes || echo CFCP_PROBE_BIN=no\r")
-    out = recv_until(s, r"CFCP_PROBE_BIN=\w+", 5.0)
+    # 等到行尾：串口输出可能分块到达（曾把 "yes" 截成 "ye" 导致误判失败）
+    out = recv_until(s, r"CFCP_PROBE_BIN=\w+\r", 5.0)
     check("binary", parse(out, "CFCP_PROBE_BIN="), "yes")
     if not ok:
         s.close()
@@ -114,6 +117,28 @@ def main() -> int:
     check("poison alive", parse(out, "CFCP_PROBE_POISON_ALIVE="), "1")
     check("poison closed", parse(out, "CFCP_PROBE_POISON_CLOSED="), "1")
     check("poison-bad exit", parse(out, "CFCP_MODE_POISON_BAD_EXIT="), "0")
+
+    # 2b) tx-bad：TX 传 NULL/野指针 → EFAULT（原厂 copy_from_user 失败），不崩溃、进程存活
+    out = run_probe(s, "tx-bad", 15.0)
+    check("tx null EFAULT", parse(out, "CFCP_PROBE_TX_NULL_ERRNO="), "14")
+    check("tx null bad->EFAULT", parse(out, "CFCP_PROBE_TX_NULL_BAD="), "1")
+    check("tx ptr EFAULT", parse(out, "CFCP_PROBE_TX_PTR_ERRNO="), "14")
+    check("tx ptr bad->EFAULT", parse(out, "CFCP_PROBE_TX_PTR_BAD="), "1")
+    check("tx 0x4522 ptr EFAULT", parse(out, "CFCP_PROBE_TX4522_PTR_ERRNO="), "14")
+    check("tx 0x4522 ptr bad->EFAULT", parse(out, "CFCP_PROBE_TX4522_PTR_BAD="), "1")
+    check("tx alive", parse(out, "CFCP_PROBE_TX_ALIVE="), "1")
+    check("tx-bad exit", parse(out, "CFCP_MODE_TX_BAD_EXIT="), "0")
+
+    # 2c) upgrade-bad：UPGRADE(0x4544) 传 NULL/野指针 → EFAULT；可读但帧头非法 → EINVAL
+    out = run_probe(s, "upgrade-bad", 15.0)
+    check("upgrade null EFAULT", parse(out, "CFCP_PROBE_UP_NULL_ERRNO="), "14")
+    check("upgrade null bad->EFAULT", parse(out, "CFCP_PROBE_UP_NULL_BAD="), "1")
+    check("upgrade ptr EFAULT", parse(out, "CFCP_PROBE_UP_PTR_ERRNO="), "14")
+    check("upgrade ptr bad->EFAULT", parse(out, "CFCP_PROBE_UP_PTR_BAD="), "1")
+    check("upgrade bad markers EINVAL", parse(out, "CFCP_PROBE_UP_BADMARK_ERRNO="), "22")
+    check("upgrade bad markers ok", parse(out, "CFCP_PROBE_UP_BADMARK="), "1")
+    check("upgrade alive", parse(out, "CFCP_PROBE_UP_ALIVE="), "1")
+    check("upgrade-bad exit", parse(out, "CFCP_MODE_UPGRADE_BAD_EXIT="), "0")
 
     # 3) poison-good：毒 fd + 合法 0x208 缓冲 → 原厂 private_data+9 写 oops（SIGSEGV=11 → shell 139）
     out = run_probe(s, "poison-good", 15.0)

@@ -5,9 +5,11 @@
  *   "already open !" and returns 0 without setting file->private_data (the poison fd).
  * - cfcp_device_map_release decrements that refcount ("do not close !" while > 0); closing all
  *   fds lets the next open become a normal primary fd again.
- * - cfcp_device_map_ioctl handles 0x4512/0x4522/0x4532 via the TX path, 0x4544 via upgrade,
- *   0x4545 via START (dereferences private_data -> oops on poison fd); 0x4566 first does
- *   copy_from_user(0x208) and on success jumps to the same private_data(+9)=1 store as 0x4545
+ * - cfcp_device_map_ioctl handles 0x4512/0x4522/0x4532 via the TX path (copy_from_user of the
+ *   frame header/payload: NULL/wild/unreadable user buffer -> -EFAULT), 0x4544 via upgrade
+ *   (copy_from_user of the frame -> NULL/wild pointer -EFAULT; readable but bad marker/checksum
+ *   -> -EINVAL), 0x4545 via START (dereferences private_data -> oops on poison fd); 0x4566 first
+ *   does copy_from_user(0x208) and on success jumps to the same private_data(+9)=1 store as 0x4545
  *   (so it also oopses on a poison fd; on copy failure returns -EFAULT without touching
  *   private_data); unknown cmds hit the invalid-cmd log path and return 0.
  *

@@ -57,6 +57,18 @@ static uint8_t cfcp_checksum(const uint8_t *buf, size_t len) {
     return (uint8_t)(~sum);
 }
 
+/* 用户指针可读性检查（pipe 写入，不直接解引用）：对应原厂 copy_from_user 失败返回 -EFAULT。
+ * 0x208/0x44 等小长度远小于管道 4096 字节容量，不会阻塞；读端开着写失败不会触发 SIGPIPE。 */
+static int user_readable(const void *arg, size_t n) {
+    if (!arg || n == 0) return 0;
+    int p[2];
+    if (pipe(p) != 0) return 0;
+    ssize_t w = write(p[1], arg, n);
+    close(p[0]);
+    close(p[1]);
+    return w == (ssize_t)n;
+}
+
 static int is_cfcp_path(const char *path) {
     return path && strcmp(path, CFCP_DEV) == 0;
 }
@@ -131,7 +143,13 @@ int ioctl(int fd, unsigned long request, ...) {
     if (fd >= 0 && fd == g_cfcp_fd) {
         if (request == IOCTL_CFCP_UPGRADE) {
             const uint8_t *fp = (const uint8_t *)arg;
-            if (!fp || fp[0] != 0xfe || fp[1] != 0x5a || fp[2] != 0xaa || fp[3] != 0xa5 ||
+            /* 原厂驱动先 copy_from_user：NULL/野指针/不可读 → -EFAULT（不能直接解引用） */
+            if (!user_readable(fp, 20)) {
+                hook_log("[ota-hook] ioctl(0x4544) unreadable arg -> EFAULT\n");
+                errno = EFAULT;
+                return -1;
+            }
+            if (fp[0] != 0xfe || fp[1] != 0x5a || fp[2] != 0xaa || fp[3] != 0xa5 ||
                 fp[17] != 0xa5 || fp[18] != 0x55 || fp[19] != 0x5a) {
                 hook_log("[ota-hook] ioctl(0x4544) bad frame markers\n");
                 errno = EINVAL;

@@ -457,8 +457,11 @@ static int cfcp_user_readable(const void *arg, size_t n) {
 static int cfcp_handle_tx(cfcp_ctx_t *ctx, unsigned long request, void *arg) {
     unsigned tc = __sync_add_and_fetch(&g_tx_calls, 1);
     const unsigned char *fp = (const unsigned char *)arg;
-    if (!fp) {
-        cfcp_log("ioctl %s TX(0x%lx) null arg -> EFAULT", ctx->poison ? "poison" : "primary", request);
+    /* 原厂驱动 TX(0x4512/0x4522/0x4532) 走 copy_from_user：空指针、野指针、或缓冲区不足 0x44
+     * 字节跨入未映射页都会返回 -EFAULT，而不是内核 oops。这里用 pipe 写入校验用户缓冲可读，
+     * 不可读时不访问，避免插件所在的 Launcher/探针进程 SIGSEGV。 */
+    if (!cfcp_user_readable(fp, FRAME_HDR)) {
+        cfcp_log("ioctl %s TX(0x%lx) arg=%p unreadable -> EFAULT", ctx->poison ? "poison" : "primary", request, arg);
         errno = EFAULT;
         return -1;
     }
@@ -467,6 +470,13 @@ static int cfcp_handle_tx(cfcp_ctx_t *ctx, unsigned long request, void *arg) {
     if (blen > 1024) {
         cfcp_log("ioctl %s TX(0x%lx) illegal payload blen=%u (ignored, not copied)", ctx->poison ? "poison" : "primary", request, blen);
     } else if (blen > 0) {
+        /* 载荷同样来自用户态：不可读（未映射/截断）→ 原厂 copy_from_user 失败返回 -EFAULT */
+        if (!cfcp_user_readable(fp + FRAME_HDR, blen)) {
+            cfcp_log("ioctl %s TX(0x%lx) payload arg=%p blen=%u unreadable -> EFAULT",
+                     ctx->poison ? "poison" : "primary", request, (const void *)(fp + FRAME_HDR), blen);
+            errno = EFAULT;
+            return -1;
+        }
         cfcp_record_set_item(prop, fp + FRAME_HDR, blen);
     }
     cfcp_log("ioctl %s TX(0x%lx) #%u arg=%p prop=0x%x blen=%u", ctx->poison ? "poison" : "primary",
@@ -482,7 +492,14 @@ static int cfcp_plugin_ioctl(void *vctx, unsigned long request, void *arg) {
      * so it succeeds even on a poison/secondary fd (critical for zlink-rescue). */
     case CFCP_IOCTL_CLASS_UPGRADE: {
         const unsigned char *fp = (const unsigned char *)arg;
-        if (!fp || fp[0] != 0xfe || fp[1] != 0x5a || fp[2] != 0xaa || fp[3] != 0xa5 ||
+        /* 原厂驱动先用 copy_from_user 读帧：NULL/野指针/不可读 → -EFAULT（不能直接解引用，
+         * 否则插件所在进程会吃 SIGSEGV，而不是像驱动那样返回错误）。帧头/帧尾/校验和共访问前 20 字节。 */
+        if (!cfcp_user_readable(fp, 20)) {
+            cfcp_log("ioctl UPGRADE(0x4544) arg=%p unreadable -> EFAULT", arg);
+            errno = EFAULT;
+            return -1;
+        }
+        if (fp[0] != 0xfe || fp[1] != 0x5a || fp[2] != 0xaa || fp[3] != 0xa5 ||
             fp[17] != 0xa5 || fp[18] != 0x55 || fp[19] != 0x5a) {
             cfcp_log("ioctl UPGRADE(0x4544) bad frame markers");
             errno = EINVAL;
