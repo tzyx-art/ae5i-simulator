@@ -27,3 +27,6 @@ sim_ed25519
 .build/
 host/AE5iViewer/.build/
 Package.resolved
+
+__pycache__/
+*.pyc
