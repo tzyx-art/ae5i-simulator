@@ -817,31 +817,11 @@ static void rc_run_action_cmds(rc_action_t *act) {
     g_action_depth--;
 }
 
-/* 标准启动阶段（boot trigger）只执行一次：避免固件在 late-init 里 trigger early-boot/boot 后
- * 模拟器的标准序列再触发一遍导致命令跑两遍（重复 start / 重复写文件）。
- * 只对启动阶段去重；运行期由属性动作等发起的普通 trigger 仍按 Android 语义可重复触发。 */
-static const char *const k_boot_phase_triggers[] = { "early-init", "init", "late-init", "early-boot", "boot", NULL };
-static int g_boot_phase_fired[5];
-
-static int boot_phase_index(const char *name) {
-    for (int i = 0; k_boot_phase_triggers[i]; ++i) {
-        if (strcmp(k_boot_phase_triggers[i], name) == 0) return i;
-    }
-    return -1;
-}
-
+/* 任意来源（qinit 序列、固件动作里的 trigger、属性动作）执行 trigger 都走这里，可重复触发；
+ * 仅在入口登记启动阶段已执行，供 qinit 自己的启动序列（rc_boot_trigger）判断是否需要跳过。 */
 static void rc_exec_trigger(const char *trigger_name) {
     if (!trigger_name || !*trigger_name) return;
-    int bpi = boot_phase_index(trigger_name);
-    if (bpi >= 0) {
-        if (g_boot_phase_fired[bpi]) {
-            char sm[160];
-            snprintf(sm, sizeof sm, "[qinit] rc trigger %s skipped (already fired)\n", trigger_name);
-            logmsg(sm);
-            return;
-        }
-        g_boot_phase_fired[bpi] = 1;
-    }
+    rc_mark_trigger_fired(&g_rc, trigger_name);
     if (strcmp(trigger_name, "sdk_laterc") == 0 || strcmp(trigger_name, "app_laterc") == 0) {
         /* LATERC 文件本身是标准 rc 语法（on sdk_laterc / on app_laterc + export）；交给同一解析器，
          * 随后按 trigger 正常执行，不再用单独的行解析器。 */
@@ -1835,16 +1815,29 @@ static int rc_has_trigger(const char *name) {
     return 0;
 }
 
+/* qinit 自己的标准启动序列入口：若该启动阶段已在此前执行过（例如固件 late-init 的命令里
+ * 已经 `trigger early-boot` / `trigger boot`）则跳过，避免同一阶段命令跑两遍。
+ * 固件运行期显式 `trigger boot` 走 rc_exec_trigger，不受此门限制（保持 Android 可重复触发语义）。 */
+static void rc_boot_trigger(const char *name) {
+    if (!rc_boot_phase_claim(&g_rc, name)) {
+        char sm[160];
+        snprintf(sm, sizeof sm, "[qinit] rc trigger %s skipped (already fired during boot sequence)\n", name);
+        logmsg(sm);
+        return;
+    }
+    rc_exec_trigger(name);
+}
+
 /* 标准 Android 启动序列：early-init → init → late-init（其命令里通常 trigger early-boot/boot）
  * → early-boot → boot。qinit 先补 late-init（若固件声明）；随后外部再触发 early-boot 与 boot，
- * 已被 late-init 触发过的阶段由 rc_exec_trigger 的已触发名单跳过，不会重复执行。
+ * 已被 late-init 触发过的阶段由 rc_boot_trigger 跳过，不会重复执行。
  * 本固件自定义 init 在 early-boot 里 trigger sdk-boot 等，不受影响。 */
 static void rc_fire_standard_boot_triggers(void) {
-    if (rc_has_trigger("late-init")) rc_exec_trigger("late-init");
+    if (rc_has_trigger("late-init")) rc_boot_trigger("late-init");
 }
 
 static void rc_fire_boot_trigger(void) {
-    if (rc_has_trigger("boot")) rc_exec_trigger("boot");
+    if (rc_has_trigger("boot")) rc_boot_trigger("boot");
 }
 
 static void copyfile(const char *src, const char *dst) {
@@ -1863,6 +1856,7 @@ int main(void) {
     mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
     mkdir("/dev/pts", 0755); mkdir("/dev/shm", 0777);
     mount("devpts", "/dev/pts", "devpts", 0, NULL);
+    signal(SIGPIPE, SIG_IGN); /* 属性 socket 写已关闭客户端不因 SIGPIPE 退出（不依赖 PID1 默认忽略） */
     load_wait_scale();
 
     int cfd = open("/dev/console", O_WRONLY);
@@ -1956,10 +1950,10 @@ int main(void) {
         unlink("/tmp/sp/bootanim.done");
         if (g_rc_active) {
             logmsg("[qinit] executing /init.rc (early)\n");
-            rc_exec_trigger("early-init");
-            rc_exec_trigger("init");
+            rc_boot_trigger("early-init");
+            rc_boot_trigger("init");
             rc_fire_standard_boot_triggers(); /* late-init（如声明） */
-            rc_exec_trigger("early-boot");
+            rc_boot_trigger("early-boot");
             rc_fire_boot_trigger();           /* boot（如声明） */
             launcher_pid = g_launcher_pid;
             launcher_early = 1;
@@ -2014,10 +2008,10 @@ int main(void) {
         if (!launcher_early) {
             if (g_rc_active) {
                 logmsg("[qinit] executing /init.rc (early-init -> init -> early-boot)\n");
-                rc_exec_trigger("early-init");
-                rc_exec_trigger("init");
+                rc_boot_trigger("early-init");
+                rc_boot_trigger("init");
                 rc_fire_standard_boot_triggers(); /* late-init（如声明） */
-                rc_exec_trigger("early-boot");
+                rc_boot_trigger("early-boot");
                 rc_fire_boot_trigger();           /* boot（如声明） */
                 launcher_pid = g_launcher_pid;
                 logmsg("[qinit] services_ready\n");
@@ -2192,13 +2186,14 @@ int main(void) {
             }
         }
         /* 主循环节拍：优先在属性服务 socket 上等待（有 setprop 立刻唤醒），否则 100ms 巡检 */
-        int pfd = g_prop_ready ? prop_service_fd(&g_prop) : -1;
-        if (pfd >= 0) {
-            struct pollfd pf;
-            pf.fd = pfd;
-            pf.events = POLLIN;
-            pf.revents = 0;
-            (void)poll(&pf, 1, 100);
+        if (g_prop_ready && prop_service_fd(&g_prop) >= 0) {
+            /* 同时监听 listen fd 与活跃客户端 fd：拆包/延迟的数据一到就处理；超时不大于最近
+             * 客户端截止时间，避免 100ms 巡检节拍把半包客户端拖过期 */
+            struct pollfd pfs[PROP_MAX_CLIENTS + 1];
+            int timeout_ms = 100;
+            int nf = prop_service_pollfds(&g_prop, pfs, PROP_MAX_CLIENTS + 1, &timeout_ms);
+            if (nf > 0) (void)poll(pfs, (nfds_t)nf, timeout_ms);
+            else usleep((useconds_t)timeout_ms * 1000);
             prop_service_poll(&g_prop);
             drain_prop_actions(); /* 属性 socket 触发的 ctl.start/stop 等会发布 init.svc.*，统一在此排空 */
         } else {

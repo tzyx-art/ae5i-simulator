@@ -19,6 +19,7 @@
 #define RC_MAX_PROPS      256
 #define RC_MAX_EXPORTS    128   /* export 表独立容量：init.gui.rc(16)+init.environ.rc(9)+LATERC 等远超 24 */
 #define RC_MAX_IMPORTS    16
+#define RC_MAX_BOOT_PHASES 8
 
 typedef struct {
     char key[96];
@@ -93,6 +94,7 @@ typedef struct {
     char first_overflow[160];
     int missing_imports;
     char first_missing_import[128];
+    unsigned char boot_phase_fired[RC_MAX_BOOT_PHASES]; /* 启动阶段 trigger 已执行标记（见下） */
 } rc_config_t;
 
 /* 初始化/清零配置。cfg 必须是静态/已清零内存，或此前调用过 rc_config_free()。 */
@@ -109,5 +111,14 @@ int rc_set_export(rc_config_t *cfg, const char *key, const char *val); /* 0 成�
 
 /* 判断 on property: 动作是否匹配本次属性变化（精确或 "*" 通配）。 */
 int rc_action_matches_property(const rc_action_t *a, const char *name, const char *value);
+
+/* 启动阶段 trigger（early-init/init/late-init/early-boot/boot）顺序辅助。
+ * qinit 自动执行的启动序列用 rc_boot_phase_claim 避免与固件 late-init 内部已经触发的阶段
+ * 重复执行（同一阶段命令不跑两遍）；固件运行期显式 `trigger` 不走 claim，仍按 Android 语义
+ * 可重复触发。 */
+int rc_boot_phase_index(const char *name);                    /* 启动阶段序号；非启动阶段返回 -1 */
+int rc_boot_phase_claim(rc_config_t *cfg, const char *name);  /* 1 = 应由 qinit 序列执行；0 = 已执行过 */
+int rc_boot_phase_fired(const rc_config_t *cfg, int idx);     /* idx 来自 rc_boot_phase_index */
+void rc_mark_trigger_fired(rc_config_t *cfg, const char *name); /* 任意来源执行了 trigger 时登记 */
 
 #endif

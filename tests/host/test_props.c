@@ -163,8 +163,96 @@ static void test_prop_socket_nonblock(void) {
     prop_service_close(&ps);
 }
 
+/* 槽满时不得丢弃新连接：连接留在 listen backlog，等槽位释放后仍被处理 */
+static void test_prop_socket_full_backlog(void) {
+    char dir[] = "/tmp/ae5i_propfull_XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char area_path[256], sock_path[256];
+    snprintf(area_path, sizeof area_path, "%s/__properties__", dir);
+    snprintf(sock_path, sizeof sock_path, "%s/property_service", dir);
+    prop_service_t ps;
+    memset(&ps, 0, sizeof ps);
+    assert(prop_service_init(&ps, area_path, sock_path, 0x8000, NULL, NULL, NULL) == 0);
+
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", sock_path);
+
+    /* 占满全部槽：连接但不发数据（模拟慢客户端/沉默客户端） */
+    int silent[PROP_MAX_CLIENTS];
+    for (int i = 0; i < PROP_MAX_CLIENTS; ++i) {
+        silent[i] = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(silent[i] >= 0 && connect(silent[i], (struct sockaddr *)&sa, sizeof sa) == 0);
+    }
+    assert(prop_service_poll(&ps) == 0);
+    int used = 0;
+    for (int i = 0; i < PROP_MAX_CLIENTS; ++i) if (ps.clients[i].fd >= 0) used++;
+    assert(used == PROP_MAX_CLIENTS);
+
+    /* 第 17 个客户端：发完整请求；槽满时 poll 不 accept、不关闭它、不阻塞 */
+    struct prop_msg msg;
+    memset(&msg, 0, sizeof msg);
+    msg.cmd = PROP_MSG_SETPROP;
+    snprintf(msg.name, sizeof msg.name, "test.sock.wait");
+    snprintf(msg.value, sizeof msg.value, "ok2");
+    int extra = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(extra >= 0 && connect(extra, (struct sockaddr *)&sa, sizeof sa) == 0);
+    assert(write(extra, &msg, sizeof msg) == (ssize_t)sizeof msg);
+    long long t0 = t_mono_ms();
+    assert(prop_service_poll(&ps) == 0);
+    assert(t_mono_ms() - t0 < 100);
+    char v[PROP_VALUE_MAX];
+    assert(prop_service_get(&ps, "test.sock.wait", v, sizeof v) == -1);
+    /* 连接仍存活且服务端未写回包（MSG_PEEK 非阻塞：EAGAIN 表示连接开着但还没数据） */
+    char pk;
+    ssize_t pr = recv(extra, &pk, 1, MSG_PEEK | MSG_DONTWAIT);
+    assert(pr == -1 && (errno == EAGAIN || errno == EWOULDBLOCK));
+
+    /* 沉默客户端超时被清理后，挂起的第 17 个连接应被 accept 并完成处理 */
+    usleep((PROP_CLIENT_TIMEOUT_MS + 100) * 1000);
+    assert(prop_service_poll(&ps) == 1);
+    assert(prop_service_get(&ps, "test.sock.wait", v, sizeof v) == 0 && strcmp(v, "ok2") == 0);
+    char ok[8];
+    assert(read(extra, ok, sizeof ok) == 2 && memcmp(ok, "ok", 2) == 0);
+    close(extra);
+    for (int i = 0; i < PROP_MAX_CLIENTS; ++i) close(silent[i]);
+    prop_service_close(&ps);
+}
+
+/* 客户端 send 完立刻 close：服务端回 "ok" 时连接已断，不得触发 SIGPIPE 杀掉进程 */
+static void test_prop_socket_early_close(void) {
+    char dir[] = "/tmp/ae5i_propclose_XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char area_path[256], sock_path[256];
+    snprintf(area_path, sizeof area_path, "%s/__properties__", dir);
+    snprintf(sock_path, sizeof sock_path, "%s/property_service", dir);
+    prop_service_t ps;
+    memset(&ps, 0, sizeof ps);
+    assert(prop_service_init(&ps, area_path, sock_path, 0x8000, NULL, NULL, NULL) == 0);
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", sock_path);
+    struct prop_msg msg;
+    memset(&msg, 0, sizeof msg);
+    msg.cmd = PROP_MSG_SETPROP;
+    snprintf(msg.name, sizeof msg.name, "test.sock.early");
+    snprintf(msg.value, sizeof msg.value, "bye");
+    int c = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(c >= 0 && connect(c, (struct sockaddr *)&sa, sizeof sa) == 0);
+    assert(write(c, &msg, sizeof msg) == (ssize_t)sizeof msg);
+    close(c); /* 立即关闭，不等回包 */
+    assert(prop_service_poll(&ps) == 1);
+    char v[PROP_VALUE_MAX];
+    assert(prop_service_get(&ps, "test.sock.early", v, sizeof v) == 0 && strcmp(v, "bye") == 0);
+    prop_service_close(&ps);
+}
+
 int main(void) {
     test_prop_socket_nonblock();
+    test_prop_socket_full_backlog();
+    test_prop_socket_early_close();
 
     char dir[] = "/tmp/ae5i_prop_test_XXXXXX";
     assert(mkdtemp(dir) != NULL);

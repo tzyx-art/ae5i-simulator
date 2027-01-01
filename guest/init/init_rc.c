@@ -411,3 +411,37 @@ int rc_action_matches_property(const rc_action_t *a, const char *name, const cha
     if (strcmp(a->prop_val, "*") == 0) return 1;
     return value && strcmp(a->prop_val, value) == 0;
 }
+
+/* 启动阶段 trigger 表：顺序即标准 Android 启动链路。 */
+static const char *const k_boot_phase_triggers[] = {
+    "early-init", "init", "late-init", "early-boot", "boot", NULL
+};
+
+int rc_boot_phase_index(const char *name) {
+    if (!name) return -1;
+    for (int i = 0; k_boot_phase_triggers[i]; ++i) {
+        if (strcmp(k_boot_phase_triggers[i], name) == 0) return i;
+    }
+    return -1;
+}
+
+int rc_boot_phase_claim(rc_config_t *cfg, const char *name) {
+    int idx = rc_boot_phase_index(name);
+    if (idx < 0) return 1; /* 非启动阶段：不设门 */
+    if (idx >= RC_MAX_BOOT_PHASES) return 1;
+    if (!cfg) return 1;
+    if (cfg->boot_phase_fired[idx]) return 0;
+    cfg->boot_phase_fired[idx] = 1;
+    return 1;
+}
+
+int rc_boot_phase_fired(const rc_config_t *cfg, int idx) {
+    if (!cfg || idx < 0 || idx >= RC_MAX_BOOT_PHASES) return 0;
+    return cfg->boot_phase_fired[idx] ? 1 : 0;
+}
+
+void rc_mark_trigger_fired(rc_config_t *cfg, const char *name) {
+    int idx = rc_boot_phase_index(name);
+    if (!cfg || idx < 0 || idx >= RC_MAX_BOOT_PHASES) return;
+    cfg->boot_phase_fired[idx] = 1;
+}

@@ -160,7 +160,7 @@ int prop_service_init(prop_service_t *ps, const char *area_path, const char *soc
         return -1;
     }
     (void)chmod(socket_path, 0666);
-    if (listen(fd, 16) != 0) {
+    if (listen(fd, 64) != 0) {
         plog("property listen failed: %s", strerror(errno));
         close(fd);
         prop_area_close(&ps->area);
@@ -329,9 +329,15 @@ static int drain_client_slot(prop_service_t *ps, int idx) {
                 } else {
                     plog("bad prop_msg cmd=%u", msg.cmd);
                 }
-                /* __system_property_set send 后 poll(250ms) 等回包即认为成功；回 "ok" 让它立刻返回 */
+                /* __system_property_set send 后 poll(250ms) 等回包即认为成功；回 "ok" 让它立刻返回。
+                 * 客户端可能 send 完就关闭：用 MSG_NOSIGNAL（无则靠 accept 时的 SO_NOSIGPIPE / qinit
+                 * 已忽略 SIGPIPE），避免写已关闭连接触发 SIGPIPE。 */
                 const char ok[2] = { 'o', 'k' };
+#ifdef MSG_NOSIGNAL
+                if (send(c->fd, ok, 2, MSG_NOSIGNAL) < 0) {}
+#else
                 if (write(c->fd, ok, 2) < 0) {}
+#endif
                 close_client_slot(ps, idx);
                 return 1;
             }
@@ -367,21 +373,22 @@ int prop_service_poll(prop_service_t *ps) {
     int handled = 0;
     /* 先处理已接入的客户端（读当前可读数据 + 绝对截止时间清理） */
     for (int i = 0; i < PROP_MAX_CLIENTS; ++i) handled += drain_client_slot(ps, i);
-    /* 再接入排队的新连接，每轮最多 32 个；槽满则立刻关闭（不阻塞、不丢已有半包状态） */
+    /* 再接入排队的新连接，每轮最多 32 个；槽满就直接停手不 accept（连接留在 listen backlog，
+     * 等槽位释放后再收，不丢请求、不阻塞）。 */
     for (int i = 0; i < 32; ++i) {
+        int slot = free_client_slot(ps);
+        if (slot < 0) break;
         int cfd = accept_cloexec(ps->listen_fd);
         if (cfd < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        int slot = free_client_slot(ps);
-        if (slot < 0) {
-            plog("prop client rejected: all %d slots busy", PROP_MAX_CLIENTS);
-            close(cfd);
-            continue;
-        }
         int fl = fcntl(cfd, F_GETFL, 0);
         if (fl >= 0) fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+#ifdef SO_NOSIGPIPE
+        int one = 1;
+        setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
         prop_client_t *c = &ps->clients[slot];
         c->fd = cfd;
         c->got = 0;
@@ -392,6 +399,39 @@ int prop_service_poll(prop_service_t *ps) {
 }
 
 int prop_service_fd(const prop_service_t *ps) { return ps ? ps->listen_fd : -1; }
+
+int prop_service_pollfds(prop_service_t *ps, struct pollfd *fds, int max, int *timeout_ms) {
+    if (timeout_ms) *timeout_ms = 100;
+    if (!ps || !ps->ready || !fds || max <= 0) return 0;
+    int n = 0;
+    int active = 0;
+    long long nearest = 0;
+    for (int i = 0; i < PROP_MAX_CLIENTS; ++i) {
+        prop_client_t *c = &ps->clients[i];
+        if (c->fd < 0) continue;
+        active = 1;
+        if (n < max) {
+            fds[n].fd = c->fd;
+            fds[n].events = POLLIN;
+            fds[n].revents = 0;
+            n++;
+        }
+        if (nearest == 0 || c->deadline_ms < nearest) nearest = c->deadline_ms;
+    }
+    /* 有空闲槽才监听 listen fd：槽满时不把它交给 poll，避免监听 fd 一直可读导致空转 */
+    if (ps->listen_fd >= 0 && free_client_slot(ps) >= 0 && n < max) {
+        fds[n].fd = ps->listen_fd;
+        fds[n].events = POLLIN;
+        fds[n].revents = 0;
+        n++;
+    }
+    if (active && nearest > 0 && timeout_ms) {
+        long long rem = nearest - mono_ms();
+        if (rem < 1) rem = 1;
+        if (rem < 100) *timeout_ms = (int)rem;
+    }
+    return n;
+}
 
 int prop_service_foreach(prop_service_t *ps, int (*cb)(const char *name, const char *value, void *ud), void *ud) {
     if (!ps || !ps->ready) return -1;

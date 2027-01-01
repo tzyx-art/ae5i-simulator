@@ -13,6 +13,7 @@
  */
 
 #include "prop_area.h"
+#include <poll.h>
 #include <stddef.h>
 
 #define PROP_SOCKET_PATH   "/dev/socket/property_service"
@@ -23,9 +24,10 @@ typedef void (*prop_changed_fn)(void *ud, const char *name, const char *value);
 
 /* 属性 socket 客户端槽：accept 后非阻塞读 196B prop_msg；半包/沉默客户端最多占一个槽
  * PROP_CLIENT_TIMEOUT_MS 毫秒就被丢弃，不会阻塞 init 主循环（原实现同步 read + 500ms 超时，
- * 慢速滴流可把主循环拖住几十秒）。 */
-#define PROP_MAX_CLIENTS       4
-#define PROP_CLIENT_TIMEOUT_MS 200
+ * 慢速滴流可把主循环拖住几十秒）。
+ * 槽位够启动阶段多进程同时 setprop；槽满时新连接留在 listen backlog（不 accept、不丢）。 */
+#define PROP_MAX_CLIENTS       16
+#define PROP_CLIENT_TIMEOUT_MS 500
 typedef struct {
     int fd;                                /* -1 = 空闲槽 */
     unsigned char buf[sizeof(struct prop_msg)];
@@ -66,6 +68,10 @@ int prop_service_get(prop_service_t *ps, const char *name, char *out, size_t cap
  * 只读当前可读数据，绝不阻塞等待客户端补齐 196 字节。 */
 int prop_service_poll(prop_service_t *ps);
 int prop_service_fd(const prop_service_t *ps);
+/* 填充 pollfd：活跃客户端 fd 全部纳入（拆包/调度延迟时数据一到就能处理，不受主循环 100ms 节拍影响）；
+ * listen fd 仅在存在空闲槽时纳入（槽满时让连接留在 backlog，避免 poll 空转）。
+ * timeout_ms 输出建议 poll 超时：<=100ms，且不超过最近一个客户端的截止时间。返回填入的 fd 数。 */
+int prop_service_pollfds(prop_service_t *ps, struct pollfd *fds, int max, int *timeout_ms);
 int prop_service_foreach(prop_service_t *ps, int (*cb)(const char *name, const char *value, void *ud), void *ud);
 void prop_service_close(prop_service_t *ps);
 

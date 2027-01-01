@@ -208,12 +208,56 @@ static void test_action_cmd_growth(void) {
     free(one);
 }
 
+/* 启动阶段 trigger 顺序：qinit 自动启动序列只在“该阶段尚未执行”时触发；
+ * 固件 late-init 里已 trigger early-boot/boot 时外部序列跳过，不重复执行；
+ * 非启动阶段与非 qinit 序列（运行期显式 trigger）不受此门限制。 */
+static void test_boot_phase_gating(void) {
+    static rc_config_t cfg;
+    rc_init_config(&cfg);
+    assert(rc_boot_phase_index("early-init") == 0);
+    assert(rc_boot_phase_index("init") == 1);
+    assert(rc_boot_phase_index("late-init") == 2);
+    assert(rc_boot_phase_index("early-boot") == 3);
+    assert(rc_boot_phase_index("boot") == 4);
+    for (int i = 0; i < 5; ++i) assert(!rc_boot_phase_fired(&cfg, i));
+    assert(rc_boot_phase_index("sdk-boot") == -1);
+
+    /* qinit 序列: early-init, init, late-init 依次 claim 通过 */
+    assert(rc_boot_phase_claim(&cfg, "early-init") == 1);
+    assert(rc_boot_phase_claim(&cfg, "early-init") == 0); /* 重复调用被门住 */
+    assert(rc_boot_phase_claim(&cfg, "init") == 1);
+    assert(rc_boot_phase_claim(&cfg, "late-init") == 1);
+
+    /* 固件 late-init 的命令链里 trigger early-boot 和 boot（计入已执行） */
+    rc_mark_trigger_fired(&cfg, "early-boot");
+    rc_mark_trigger_fired(&cfg, "boot");
+    assert(rc_boot_phase_fired(&cfg, rc_boot_phase_index("early-boot")));
+    assert(rc_boot_phase_fired(&cfg, rc_boot_phase_index("boot")));
+
+    /* qinit 后续外部序列必须跳过（否则会重复执行命令） */
+    assert(rc_boot_phase_claim(&cfg, "early-boot") == 0);
+    assert(rc_boot_phase_claim(&cfg, "boot") == 0);
+
+    /* 非启动阶段（如 sdk-boot）永远放行且可重复 */
+    assert(rc_boot_phase_claim(&cfg, "sdk-boot") == 1);
+    assert(rc_boot_phase_claim(&cfg, "sdk-boot") == 1);
+
+    /* 另一路径：late-init 没有 trigger early-boot/boot 时，qinit 序列照常补触发 */
+    static rc_config_t cfg2;
+    rc_init_config(&cfg2);
+    assert(rc_boot_phase_claim(&cfg2, "late-init") == 1);
+    assert(rc_boot_phase_claim(&cfg2, "early-boot") == 1);
+    assert(rc_boot_phase_claim(&cfg2, "boot") == 1);
+    assert(rc_boot_phase_claim(&cfg2, "boot") == 0);
+}
+
 int main(void) {
     test_sample();
     test_overflow();
     test_laterc();
     test_exports_capacity();
     test_action_cmd_growth();
+    test_boot_phase_gating();
     printf("test_init_rc: OK\n");
     return 0;
 }
