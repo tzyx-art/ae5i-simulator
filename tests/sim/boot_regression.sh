@@ -88,7 +88,7 @@ run_case() {
 
 LATERC_MARKERS=("rc laterc: parse /usr/local/sdkinfo.rc" "rc laterc: parse /application/appinfo.rc" "PROJECT_CODE=AE5I")
 run_case stock "$FW_STOCK" 40 "property service ready" "first_frame ms=" "${LATERC_MARKERS[@]}"
-run_case v025 "$FW_V025" 40 "property service ready" "first_frame ms=" "started p2ptoolserver" "started nwserver" "nvm default seeded: btlib.ini" "started bluetooth_server" "/usr/local/lib/BW2231" "${LATERC_MARKERS[@]}"
+run_case v025 "$FW_V025" 40 "property service ready" "first_frame ms=" "started p2ptoolserver" "started nwserver" "nvm profile=cfmoto_8368_U_5_inch_cfg" "nvm default seeded: btlib.ini" "started bluetooth_server" "/usr/local/lib/BW2231" "${LATERC_MARKERS[@]}"
 # synthetic init.rc：验证启动阶段 trigger 顺序与去重（经 AE5I_SIM_PLATFORM_DIR 以 platform 树覆盖 /init.rc）
 # 预期：late-init 内 trigger early-boot/boot 已执行 → qinit 外部序列跳过（各一条 skipped），
 #       固件运行期属性动作再 trigger boot 仍执行一次 → rc trigger boot 共 2 次。
@@ -108,6 +108,9 @@ on late-init
     setprop test.retrigger 1
 on property:test.retrigger=1
     trigger boot
+on property:test.block=1
+    exec /bin/sleep 2
+    setprop test.block_done 1
 on early-boot
     setprop test.phase early-boot
 on boot
@@ -151,6 +154,11 @@ sys.exit(0 if ok else 1)
 PY
   then
     echo "  PASS trigger-order (${waited}s)"
+    if python3 "$ROOT/tests/sim/exec_pump_probe.py"; then
+      echo "  PASS trigger-order exec-pump probe"
+    else
+      echo "  FAIL trigger-order: exec-pump probe"; FAIL=1
+    fi
   else
     echo "  FAIL trigger-order"; FAIL=1
   fi

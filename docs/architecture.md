@@ -85,9 +85,15 @@ telemetry：每 200ms 将信号表写 /tmp/sp/telemetry.env；init simctl 变化
    - 服务崩溃按原厂式 crash-loop 保护重启：退避 1/2/4/8s；4 分钟窗口内崩溃达到 5 次（即最多重启 4 次后仍崩）标记 disabled；`oneshot` 不重启；`stop` 停掉的不自动重启。
 6. 首帧、`spawn_simctl()`（ttyAMA2 串口控制/遥测）与调试 shell（ttyAMA1）。主循环 poll 属性 socket，`setprop` 立即唤醒处理。
 
-**NVM 默认夹具**：真机 `/media/flash/nvm` 是独立持久分区（`btlib.ini` 等出厂/首次探测即存在）；模拟器 nvm 每次启动是干净的 initramfs 目录。qinit 在跑 `init.rc` 前把 `platform/etc/ae5i-sim/nvm/` 下的默认文件拷入 `/tmp/sp/media/flash/nvm`（目标已存在不覆盖，日志 `nvm default seeded: <name>`）。现有夹具：`btlib.ini = /usr/local/lib/BW2231`（AE5i 实际 WiFi/BT 芯片为 RTL8821CS/BW2231 方案，`8733bs.ko`）。不预置会让 `chipcheck` 在 QEMU 里读不到 GPIO/串口而返回 RG450，导致 `insmod_wifi_driver.sh` 选错 8821cs、`bluetooth_server` 加载 RG450 库并在约 25s 后以 code=255 崩溃循环；预置后脚本走 BW2231/8733bs 分支、`bluetooth_server` 保持运行。`8733bs.ko` 在 vexpress 内核上仍加载失败（invalid module format）、无 `wlan0`，因此 `startAp_p2pl`（`nw_control`）失败退出属平台边界。
+**NVM 默认夹具**：真机 `/media/flash/nvm` 是独立持久分区（`btlib.ini` 等出厂/首次探测即存在）；模拟器 nvm 每次启动是干净的 initramfs 目录。qinit 在跑 `init.rc` 前按平台 profile 把 `platform/etc/ae5i-sim/nvm/<profile>/` 下的默认文件拷入 `/tmp/sp/media/flash/nvm`（目标已存在不覆盖，日志 `nvm profile=<profile> dir=<dir>` 与 `nvm default seeded: <name>`）。profile 优先取内核 cmdline `qnvm_profile=`，否则从固件 `/application/appinfo.rc` 的 `SP_CONFIG_MODEL_PLATFORM_CFG` 自动识别；无匹配 profile 夹具时回退 `/etc/ae5i-sim/nvm` 根目录，两者都没有则不注入（避免把 AE5i 专用 NVM 塞给未知车型）。现有 AE5i 夹具：`nvm/cfmoto_8368_U_5_inch_cfg/btlib.ini = /usr/local/lib/BW2231`（AE5i 实际 WiFi/BT 芯片为 RTL8821CS/BW2231 方案，`8733bs.ko`）。不预置会让 `chipcheck` 在 QEMU 里读不到 GPIO/串口而返回 RG450，导致 `insmod_wifi_driver.sh` 选错 8821cs、`bluetooth_server` 加载 RG450 库并在约 25s 后以 code=255 崩溃循环；预置后脚本走 BW2231/8733bs 分支、`bluetooth_server` 保持运行。`8733bs.ko` 在 vexpress 内核上仍加载失败（invalid module format）、无 `wlan0`，因此 `startAp_p2pl`（`nw_control`）失败退出属平台边界。
 
-**平台差异（集中列在启动日志 `platform-adapt` 一行）**：QEMU vexpress 内核非车机 mach-gemini 内核、Qt 用 linuxfb 代替固件 `QT_QPA_PLATFORM=directfb`、`DFBARGS` 追加 `no-vt`、virtio-net 代替网卡、`/sbin/sys_setup.sh` `/sbin/launcherAdj.sh` 与 `console/watchdog_pet/readbtchip` 服务不执行（每条都会打 `rc skip:` 日志）、`insmod/mount/ifup` 等内核/硬件命令只记录不执行、`write` 仅允许 `/proc/sys` `/sys` `/tmp`。硬件外设（CFCP/开关/霍尔/控制器/电池/传感器）仍由 guest 插件模拟；其中 cfcp 插件是“已建模”的原厂驱动行为（二次 open 毒 fd + ioctl 0x4545 → 模拟 oops），不是真实 `rcar-taurus-cfcp.ko`。
+**平台差异（集中列在启动日志 `platform-adapt` 一行）**：QEMU vexpress 内核非车机 mach-gemini 内核、Qt 用 linuxfb 代替固件 `QT_QPA_PLATFORM=directfb`、`DFBARGS` 追加 `no-vt`、virtio-net 代替网卡、`/sbin/sys_setup.sh` `/sbin/launcherAdj.sh` 与 `console/watchdog_pet/readbtchip` 服务不执行（每条都会打 `rc skip:` 日志）、`insmod/mount/ifup` 等内核/硬件命令只记录不执行、`write` 仅允许 `/proc/sys` `/sys` `/tmp`。硬件外设（CFCP/开关/霍尔/控制器/电池/传感器）仍由 guest 插件模拟；其中 cfcp 插件是“已建模”的原厂驱动行为，不是真实 `rcar-taurus-cfcp.ko`。
+
+**`exec` / 脚本审计（SW/WS init.rc）**：
+- `on property:ro.sdkstep0.start=1`：`write /proc/sys/kernel/hotplug` 在 vexpress 内核无 `uevent_helper`，现记 `rc skip:`；`exec mdev -s` 会实际执行（约 0.9–1s），期间 qinit 通过 `qinit_pump_props_ms()` 继续服务属性 socket（`msleep` / `wait` 同样处理），避免固件 `setprop` 250ms 回包超时；`ifup lo` 属平台跳过。
+- `on property:ro.wifi.start=1`：`exec /bin/sh /usr/local/bin/insmod_wifi_driver.sh` 实际执行；`spsdc.ko`/`8733bs.ko` 在 vexpress 上 `invalid module format`，脚本退出 8，后续 `startAp_p2pl` 因无 `wlan0`/`nw_control` 退出，属内核边界。
+- `on property:ro.sdklate.start=1`：当前 SW/WS 启动路径未置该属性；其中 `/usr/local/bin/usb_uphy` 与 `/usr/local/bin/usb_control` 在固件镜像中本就不存在（`volume_control`/`device_control` 存在），若未来固件置位会按原厂 exec 失败处理并打日志。
+- `sys_setup.sh` / `launcherAdj.sh` 因 zram/overlay/oom_score_adj 依赖真实内核而显式跳过。
 
 ## 5. 固件合成与校验
 

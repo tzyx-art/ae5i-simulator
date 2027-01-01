@@ -4,6 +4,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <ctype.h>
 #include <fcntl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -40,6 +41,7 @@ static int early_launcher = 1; /* cmdline qearly=0 时等开机动画结束再�
 static uint32_t prop_area_size = PROP_AREA_DEFAULT_SIZE; /* 默认 0x5000 与原厂一致；cmdline qpropsize=<bytes> 可调试放大 */
 static int enable_carplay = 0; /* cmdline qcarplay=1 时拉起 zcarplayd（AirPlay 接收端 + MFi 就绪） */
 static int services_started = 0;
+static char g_nvm_profile[64]; /* cmdline qnvm_profile=... 覆盖自动识别的平台 NVM profile */
 
 /* 开机结束画面快照：用于 fbprobe 区分「静态 Logo/动画末帧」与 Launcher 真正绘出的首帧。 */
 static unsigned char *g_boot_frame = NULL;
@@ -480,6 +482,16 @@ static void load_wait_scale(void) {
         long v = strtol(p + 10, NULL, 0);
         if (v >= 0x1000 && v <= (long)PROP_AREA_MAX_SIZE) prop_area_size = (uint32_t)v;
     }
+    p = strstr(buf, "qnvm_profile=");
+    if (p) {
+        p += 13;
+        size_t i = 0;
+        while (p[i] && p[i] != ' ' && p[i] != '\n' && p[i] != '\r' && i < sizeof(g_nvm_profile) - 1) {
+            g_nvm_profile[i] = p[i];
+            i++;
+        }
+        g_nvm_profile[i] = '\0';
+    }
 }
 
 static void qsleep(int ms) {
@@ -501,6 +513,38 @@ static void rc_run_action_cmds(rc_action_t *act);
 static void qinit_publish_service_state(const char *svc_name, const char *state);
 static int on_ctl_request(void *ud, const char *action, const char *service);
 static void on_property_changed(void *ud, const char *name, const char *value);
+
+/* 同步等待（rc exec / msleep / wait）期间继续服务属性 socket：qinit 不能在被 rc action 阻塞时
+ * 让固件 setprop 的 250ms 回包等待超时。这里只接收并完成属性请求，on_property_changed 仅入队，
+ * 不调用 drain_prop_actions，等当前 action 返回后由最外层 trigger 统一执行属性动作，避免递归。 */
+static void qinit_pump_props_ms(int ms) {
+    if (ms <= 0) return;
+    if (!g_prop_ready || prop_service_fd(&g_prop) < 0) {
+        usleep((useconds_t)ms * 1000);
+        return;
+    }
+    struct pollfd pfs[PROP_MAX_CLIENTS + 1];
+    int timeout_ms = ms;
+    int nf = prop_service_pollfds(&g_prop, pfs, PROP_MAX_CLIENTS + 1, &timeout_ms);
+    if (timeout_ms > ms) timeout_ms = ms;
+    if (timeout_ms < 1) timeout_ms = 1;
+    if (nf > 0) (void)poll(pfs, (nfds_t)nf, timeout_ms);
+    else usleep((useconds_t)timeout_ms * 1000);
+    prop_service_poll(&g_prop);
+}
+
+static void qinit_pump_sleep_ms(long ms) {
+    if (ms <= 0) return;
+    double deadline = mono_sec() + (double)ms / 1000.0;
+    for (;;) {
+        double rem = deadline - mono_sec();
+        if (rem <= 0) break;
+        int chunk = (int)(rem * 1000.0 + 0.999);
+        if (chunk > 20) chunk = 20;
+        if (chunk < 1) chunk = 1;
+        qinit_pump_props_ms(chunk);
+    }
+}
 
 /* ---- 属性变化 → init.rc "on property:" 动作派发 ----
  * 外部进程 setprop（经 /dev/socket/property_service）与 init.rc 自己的 setprop 统一走属性服务；
@@ -655,7 +699,7 @@ static int run_cmd_timeout(char *const argv[], int timeout_ms) {
         _exit(127);
     }
     if (p < 0) return -1;
-    int waited = 0;
+    double deadline = mono_sec() + (double)timeout_ms / 1000.0;
     for (;;) {
         int st = 0;
         pid_t r = waitpid(p, &st, WNOHANG);
@@ -664,13 +708,16 @@ static int run_cmd_timeout(char *const argv[], int timeout_ms) {
             if (WIFSIGNALED(st)) return -WTERMSIG(st);
             return -1;
         }
-        if (waited >= timeout_ms) {
+        double rem = deadline - mono_sec();
+        if (rem <= 0) {
             kill(p, SIGKILL);
             waitpid(p, &st, 0);
             return -2;
         }
-        usleep(20000);
-        waited += 20;
+        int chunk = (int)(rem * 1000.0 + 0.999);
+        if (chunk > 20) chunk = 20;
+        if (chunk < 1) chunk = 1;
+        qinit_pump_props_ms(chunk);
     }
 }
 
@@ -682,6 +729,10 @@ static void rc_write_sysfs(const char *path, const char *data) {
     }
     int fd = open(path, O_WRONLY | O_CLOEXEC);
     if (fd < 0) {
+        if (strcmp(path, "/proc/sys/kernel/hotplug") == 0 && errno == ENOENT) {
+            rc_log_skip("write /proc/sys/kernel/hotplug (QEMU vexpress kernel has no uevent_helper)", "");
+            return;
+        }
         char msg[256];
         snprintf(msg, sizeof msg, "[qinit] rc write %s failed: %s\n", path, strerror(errno));
         logmsg(msg);
@@ -800,13 +851,19 @@ static void rc_run_action_cmds(rc_action_t *act) {
             long ms = strtol(xargs[0], NULL, 10);
             if (ms > 0) {
                 if (ms > 5000) ms = 5000;
-                usleep((useconds_t)ms * 1000);
+                qinit_pump_sleep_ms(ms);
             }
         } else if (strcmp(v, "wait") == 0 && xc >= 1) {
             long timeout = xc >= 2 ? strtol(xargs[1], NULL, 10) : 1000;
             if (timeout > 5000) timeout = 5000;
-            long waited = 0;
-            while (access(xargs[0], F_OK) != 0 && waited < timeout) { usleep(20000); waited += 20; }
+            double deadline = mono_sec() + (double)timeout / 1000.0;
+            while (access(xargs[0], F_OK) != 0 && mono_sec() < deadline) {
+                double rem = deadline - mono_sec();
+                int chunk = (int)(rem * 1000.0 + 0.999);
+                if (chunk > 20) chunk = 20;
+                if (chunk < 1) chunk = 1;
+                qinit_pump_props_ms(chunk);
+            }
             if (access(xargs[0], F_OK) != 0) rc_log_skip("wait timeout", xargs[0]);
         } else if (strcmp(v, "hostname") == 0 && xc >= 1) {
             int hf = open("/proc/sys/kernel/hostname", O_WRONLY | O_CLOEXEC);
@@ -1898,19 +1955,108 @@ static int copy_new_file(const char *src, const char *dst) {
 /* 出厂 NVM 默认夹具：真机 /media/flash/nvm 是独立持久分区，btlib.ini 等文件出厂/首次探测即存在；
  * 模拟器的 nvm 每次启动是干净的 initramfs 目录，缺文件会让固件脚本误走“首次探测”分支
  * （chipcheck 在 QEMU 里读不到 GPIO/串口会返回 RG450，AE5i 的 BW2231/8733BS 就被选成 8821cs）。
- * 因此在跑 init.rc 前，把 platform 的 etc/ae5i-sim/nvm/ 下默认文件拷进 /tmp/sp/media/flash/nvm（已存在不覆盖）。 */
+ * 因此在跑 init.rc 前，按平台 profile 把 platform/etc/ae5i-sim/nvm/<profile>/ 下默认文件拷进
+ * /tmp/sp/media/flash/nvm（已存在不覆盖）。profile 优先取 cmdline qnvm_profile=，否则从固件
+ * /application/appinfo.rc 的 SP_CONFIG_MODEL_PLATFORM_CFG 自动识别；找不到 profile 夹具时回退
+ * /etc/ae5i-sim/nvm 根目录（兼容旧夹具），都没有则不注入，避免给未知车型塞 AE5i 专用 NVM。 */
+static int nvm_profile_token_ok(const char *s) {
+    if (!s || !*s) return 0;
+    size_t n = strlen(s);
+    if (n > 48) return 0;
+    if (strstr(s, "..") != NULL) return 0;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (!(isalnum(c) || c == '_' || c == '-' || c == '.')) return 0;
+    }
+    return 1;
+}
+
+static int detect_platform_cfg(char *out, size_t cap) {
+    static const char *const paths[] = {
+        "/application/appinfo.rc",
+        "/tmp/sp/application/appinfo.rc",
+        NULL,
+    };
+    static const char kkey[] = "SP_CONFIG_MODEL_PLATFORM_CFG";
+    for (int pi = 0; paths[pi]; ++pi) {
+        int fd = open(paths[pi], O_RDONLY);
+        if (fd < 0) continue;
+        char buf[8192];
+        ssize_t n = read(fd, buf, sizeof buf - 1);
+        close(fd);
+        if (n <= 0) continue;
+        buf[n] = '\0';
+        for (char *p = buf; (p = strstr(p, kkey)) != NULL; ++p) {
+            if (p > buf && p[-1] != ' ' && p[-1] != '\t' && p[-1] != '\n' && p[-1] != '\r') continue;
+            char *v = p + sizeof(kkey) - 1;
+            if (*v != ' ' && *v != '\t') continue; /* 必须是完整 key，不接受前缀匹配 */
+            while (*v == ' ' || *v == '\t') v++;
+            size_t i = 0;
+            while (v[i] && v[i] != ' ' && v[i] != '\t' && v[i] != '\r' && v[i] != '\n' && v[i] != '#'
+                   && i < cap - 1) {
+                out[i] = v[i];
+                i++;
+            }
+            out[i] = '\0';
+            if (nvm_profile_token_ok(out)) return 1;
+        }
+    }
+    return 0;
+}
+
 static void seed_nvm_defaults(void) {
-    const char *srcdir = "/etc/ae5i-sim/nvm";
+    char profile[64];
+    char srcdir[192];
+    DIR *d = NULL;
+
+    profile[0] = '\0';
+    if (!g_nvm_profile[0]) {
+        if (!detect_platform_cfg(profile, sizeof profile)) {
+            logmsg("[qinit] nvm profile: no SP_CONFIG_MODEL_PLATFORM_CFG / qnvm_profile, skip default seeding\n");
+            return;
+        }
+    }
+    if (g_nvm_profile[0]) {
+        if (nvm_profile_token_ok(g_nvm_profile)) {
+            snprintf(profile, sizeof profile, "%s", g_nvm_profile);
+        } else {
+            char wb[160];
+            snprintf(wb, sizeof wb, "[qinit] WARNING invalid qnvm_profile ignored: %.48s\n", g_nvm_profile);
+            logmsg(wb);
+        }
+    }
+    if (profile[0]) {
+        snprintf(srcdir, sizeof srcdir, "/etc/ae5i-sim/nvm/%s", profile);
+        d = opendir(srcdir);
+        if (!d) {
+            char wb[220];
+            snprintf(wb, sizeof wb, "[qinit] nvm profile %s has no fixture dir, fallback /etc/ae5i-sim/nvm\n", profile);
+            logmsg(wb);
+        }
+    }
+    if (!d) {
+        snprintf(srcdir, sizeof srcdir, "/etc/ae5i-sim/nvm");
+        d = opendir(srcdir);
+        if (!d) {
+            char wb[200];
+            snprintf(wb, sizeof wb, "[qinit] nvm profile: no fixture for profile '%s', skip\n",
+                     profile[0] ? profile : "<none>");
+            logmsg(wb);
+            return;
+        }
+    }
+    char pl[256];
+    snprintf(pl, sizeof pl, "[qinit] nvm profile=%.48s dir=%.160s\n", profile[0] ? profile : "default", srcdir);
+    logmsg(pl);
+
     const char *dstdir = "/tmp/sp/media/flash/nvm";
-    DIR *d = opendir(srcdir);
-    if (!d) return;
     mkdir_parents(dstdir);
     mkdir(dstdir, 0755);
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (de->d_name[0] == '.') continue;
         char sp[320], dp[320];
-        snprintf(sp, sizeof sp, "%.200s/%.100s", srcdir, de->d_name);
+        snprintf(sp, sizeof sp, "%.220s/%.100s", srcdir, de->d_name);
         snprintf(dp, sizeof dp, "%.200s/%.100s", dstdir, de->d_name);
         struct stat st;
         if (stat(sp, &st) != 0 || !S_ISREG(st.st_mode)) continue;

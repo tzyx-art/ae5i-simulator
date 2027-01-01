@@ -28,11 +28,9 @@
 
 #include "ae5i_sim_plugin.h"
 #include "sim_common.h"
+#include "cfcp_state.h"
 
 #define CFCP_DEV "/dev/cfmoto_cfcp"
-#define IOCTL_CFCP_TX 0x4512
-#define IOCTL_CFCP_UPGRADE 0x4544
-#define IOCTL_CFCP_START 0x4545
 #define FRAME_HDR 0x44
 
 #define PROP_VEHICLE_INFO1 0x21707402u
@@ -55,11 +53,13 @@
 typedef struct {
     int poison;
     int netlink;
+    int counted;
 } cfcp_ctx_t;
 
 static const ae5i_sim_host_t *g_host;
 static char g_log_path[320] = "/tmp/sp/log/cfcp-driver-sim.log";
-static int g_open_count;
+static int g_open_seq;
+static int g_active_opens;
 static unsigned char g_stream[8192];
 static size_t g_stream_len, g_stream_off;
 static uint64_t g_last_build_ms;
@@ -316,30 +316,38 @@ static int cfcp_plugin_open(void **ctx_out, const char *path, int flags, mode_t 
         cfcp_ctx_t *nctx = (cfcp_ctx_t *)calloc(1, sizeof *nctx);
         if (!nctx) return -ENOMEM;
         nctx->netlink = 1;
+        nctx->counted = 0;
         *ctx_out = nctx;
         cfcp_log("netlink RX socket open path=%s (tid=%ld)", path, (long)syscall(SYS_gettid));
         return 0;
     }
-    int n = __sync_add_and_fetch(&g_open_count, 1);
+    int seq = __sync_add_and_fetch(&g_open_seq, 1);
+    int refs = __sync_add_and_fetch(&g_active_opens, 1);
     int compat = sim_mode() == 2;
-    int poison = (n > 1 && !compat) ? 1 : 0;
-    if (n > 1 && compat) {
-        cfcp_log("open #%d -> COMPAT primary (mode=2, no poisoning, interactive test)", n);
+    int poison = cfcp_open_should_poison(refs, compat);
+    if (refs > 1 && compat) {
+        cfcp_log("open #%d -> COMPAT primary (mode=2, active=%d, no poisoning, interactive test)", seq, refs);
     }
     if (poison) {
         int delay_ms = 600;
         const char *ds = g_host ? g_host->getenv("AE5_CFCP_OOPS_DELAY_MS") : getenv("AE5_CFCP_OOPS_DELAY_MS");
         if (ds) delay_ms = atoi(ds);
         if (delay_ms < 0) delay_ms = 0;
-        cfcp_log("open #%d -> POISON fd: delaying %d ms before returning (allow first frame)", n, delay_ms);
+        cfcp_log("open #%d -> POISON fd: delaying %d ms before returning (allow first frame, active=%d)",
+                 seq, delay_ms, refs);
         if (delay_ms > 0) usleep((useconds_t)delay_ms * 1000u);
     }
     cfcp_ctx_t *ctx = (cfcp_ctx_t *)calloc(1, sizeof *ctx);
-    if (!ctx) return -ENOMEM;
+    if (!ctx) {
+        __sync_sub_and_fetch(&g_active_opens, 1);
+        return -ENOMEM;
+    }
     ctx->poison = poison;
+    ctx->counted = 1;
     *ctx_out = ctx;
-    cfcp_log("open #%d -> %s (tid=%ld)", n, poison ? "POISON(private_data=NULL)" : "primary",
-            (long)syscall(SYS_gettid));
+    /* Keep the exact "open #N -> POISON" marker consumed by boot_regression. */
+    cfcp_log("open #%d -> %s (tid=%ld, active=%d)", seq, poison ? "POISON(private_data=NULL)" : "primary",
+            (long)syscall(SYS_gettid), refs);
     return 0;
 }
 
@@ -421,12 +429,46 @@ static uint8_t cfcp_checksum(const unsigned char *buf, size_t len) {
     return (uint8_t)(~sum);
 }
 
+static void cfcp_record_set_item(unsigned prop, const unsigned char *pl, unsigned blen) {
+    if (prop == PROP_SET_ITEM1 && blen <= sizeof g_set_item1) memcpy(g_set_item1, pl, blen);
+    else if (prop == PROP_SET_ITEM2 && blen <= sizeof g_set_item2) {
+        memcpy(g_set_item2, pl, blen);
+        if (blen >= 2 && g_host) {
+            g_host->signal_set("cfcp.tcs_cmd", (double)(g_set_item2[1] ? 1 : 0));
+        }
+    }
+    else if (prop == PROP_SET_ITEM3 && blen <= sizeof g_set_item3) memcpy(g_set_item3, pl, blen);
+    else if (prop == PROP_SET_ITEM4 && blen <= sizeof g_set_item4) memcpy(g_set_item4, pl, blen);
+    else if (prop == PROP_SET_ITEM6 && blen <= sizeof g_set_item6) memcpy(g_set_item6, pl, blen);
+}
+
+static int cfcp_handle_tx(cfcp_ctx_t *ctx, unsigned long request, void *arg) {
+    unsigned tc = __sync_add_and_fetch(&g_tx_calls, 1);
+    const unsigned char *fp = (const unsigned char *)arg;
+    if (!fp) {
+        cfcp_log("ioctl %s TX(0x%lx) null arg -> EFAULT", ctx->poison ? "poison" : "primary", request);
+        errno = EFAULT;
+        return -1;
+    }
+    unsigned prop = (unsigned)fp[16] | ((unsigned)fp[17] << 8) | ((unsigned)fp[18] << 16) | ((unsigned)fp[19] << 24);
+    unsigned blen = (unsigned)fp[48] | ((unsigned)fp[49] << 8) | ((unsigned)fp[50] << 16) | ((unsigned)fp[51] << 24);
+    if (blen > 1024) {
+        cfcp_log("ioctl %s TX(0x%lx) illegal payload blen=%u (ignored, not copied)", ctx->poison ? "poison" : "primary", request, blen);
+    } else if (blen > 0) {
+        cfcp_record_set_item(prop, fp + FRAME_HDR, blen);
+    }
+    cfcp_log("ioctl %s TX(0x%lx) #%u arg=%p prop=0x%x blen=%u", ctx->poison ? "poison" : "primary",
+            request, tc, arg, prop, blen);
+    return 0;
+}
+
 static int cfcp_plugin_ioctl(void *vctx, unsigned long request, void *arg) {
     cfcp_ctx_t *ctx = (cfcp_ctx_t *)vctx;
     if (!ctx) { errno = EBADF; return -1; }
+    switch (cfcp_classify_ioctl(request)) {
     /* Real rcar-taurus-cfcp.ko (0x10028.c): ioctl(0x4544) does NOT dereference private_data,
      * so it succeeds even on a poison/secondary fd (critical for zlink-rescue). */
-    if (request == IOCTL_CFCP_UPGRADE) {
+    case CFCP_IOCTL_CLASS_UPGRADE: {
         const unsigned char *fp = (const unsigned char *)arg;
         if (!fp || fp[0] != 0xfe || fp[1] != 0x5a || fp[2] != 0xaa || fp[3] != 0xa5 ||
             fp[17] != 0xa5 || fp[18] != 0x55 || fp[19] != 0x5a) {
@@ -454,42 +496,33 @@ static int cfcp_plugin_ioctl(void *vctx, unsigned long request, void *arg) {
         cfcp_log("ioctl UPGRADE(0x4544) ok (poison=%d) -> ota.upgrade_triggered=1 + ota.trigger", ctx->poison);
         return 0;
     }
-    if (ctx->poison) {
-        cfcp_log("ioctl poison req=0x%lx", request);
-        if (request == IOCTL_CFCP_START) poison_oops(-1, request);
-        errno = ENOTTY;
-        return -1;
-    }
-    if (request == IOCTL_CFCP_START) {
+    case CFCP_IOCTL_CLASS_START:
+        if (ctx->poison) {
+            cfcp_log("ioctl poison req=0x%lx", request);
+            poison_oops(-1, request);
+        }
         cfcp_log("ioctl primary START(0x4545) ok");
         return 0;
-    }
-    if (request == IOCTL_CFCP_TX) {
-        unsigned tc = __sync_add_and_fetch(&g_tx_calls, 1);
-        const unsigned char *fp = (const unsigned char *)arg;
-        unsigned prop = fp ? (unsigned)fp[16] | ((unsigned)fp[17] << 8) | ((unsigned)fp[18] << 16) | ((unsigned)fp[19] << 24) : 0;
-        unsigned blen = fp ? (unsigned)fp[48] | ((unsigned)fp[49] << 8) | ((unsigned)fp[50] << 16) | ((unsigned)fp[51] << 24) : 0;
-        if (fp && blen > 0 && blen <= 1024) {
-            const unsigned char *pl = fp + FRAME_HDR;
-            if (prop == PROP_SET_ITEM1 && blen <= sizeof g_set_item1) memcpy(g_set_item1, pl, blen);
-            else if (prop == PROP_SET_ITEM2 && blen <= sizeof g_set_item2) {
-                memcpy(g_set_item2, pl, blen);
-                if (blen >= 2 && g_host) {
-                    g_host->signal_set("cfcp.tcs_cmd", (double)(g_set_item2[1] ? 1 : 0));
-                }
-            }
-            else if (prop == PROP_SET_ITEM3 && blen <= sizeof g_set_item3) memcpy(g_set_item3, pl, blen);
-            else if (prop == PROP_SET_ITEM4 && blen <= sizeof g_set_item4) memcpy(g_set_item4, pl, blen);
-            else if (prop == PROP_SET_ITEM6 && blen <= sizeof g_set_item6) memcpy(g_set_item6, pl, blen);
-        }
-        cfcp_log("ioctl primary TX(0x4512) #%u arg=%p prop=0x%x blen=%u", tc, arg, prop, blen);
+    case CFCP_IOCTL_CLASS_TX:
+        /* TX path in the real driver only touches the user header/payload and signal globals,
+         * not file->private_data; it is therefore allowed on a poison fd too. */
+        return cfcp_handle_tx(ctx, request, arg);
+    default:
+        /* Real driver falls through to the invalid-cmd printk path and returns 0. */
+        cfcp_log("ioctl %s invalid cmd(0x%lx) -> 0 (real driver invalid-cmd path)",
+                 ctx->poison ? "poison" : "primary", request);
         return 0;
     }
-    return 0;
 }
 
 static int cfcp_plugin_close(void *vctx) {
-    free(vctx);
+    cfcp_ctx_t *ctx = (cfcp_ctx_t *)vctx;
+    if (!ctx) return 0;
+    if (ctx->counted) {
+        int left = __sync_sub_and_fetch(&g_active_opens, 1);
+        cfcp_log("close (poison=%d) active=%d", ctx->poison, left);
+    }
+    free(ctx);
     return 0;
 }
 

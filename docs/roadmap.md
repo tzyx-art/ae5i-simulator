@@ -1,0 +1,29 @@
+# Roadmap / 明确推迟项
+
+更新时间：2027-01-01
+
+## 已落地（本轮）
+
+- 一键门禁：`scripts/verify.sh`（quick / `--full` / `--package`）。
+- init 构建零 `-Wformat-truncation`，`-Werror=format-truncation` 上闸。
+- NVM 默认夹具按平台 profile 选择（`qnvm_profile=` / `appinfo.rc` `PLATFORM_CFG` 自动识别）。
+- 其余 `exec` 工具/脚本审计（`mdev -s`、`insmod_wifi_driver.sh`、`usb_*`、`volume_control`、`device_control`）。
+- qinit 在同步 `exec` / `msleep` / `wait` 等待期间继续服务属性 socket。
+- CFCP 小版本：active-open 引用计数与 close 语义、0x4512/0x4522/0x4532 TX、0x4545 毒 fd oops、0x4544 upgrade、未知 cmd 按原厂返回 0，host 单测 `test_cfcp`。
+
+## 明确推迟（Deferred）
+
+1. **原厂 `/bin/init` 运行 spike（1–2 天时间盒）**  
+   在现有 vexpress 内核上尝试用原厂固件 rootfs 的 `/init -> bin/init`（56KB glibc ELF）取代 qinit 的 init.rc/服务/属性层。  
+   已验证前提：overlay 已含 `/bin/init` 与固件 glibc；关键风险是原厂 init 自身接管属性服务与 /dev/__properties__、qinit 的 `LD_PRELOAD` 插件注入必须另行解决、`init.platform.rc` 的 squashfs/yaffs2 mount 在 QEMU 无对应块设备。  
+   触发条件：需要原厂 init.rc 语义作为 oracle，或需要长期通用固件兼容时再开限时支线；默认继续使用 qinit。
+
+2. **通用 init.rc 服务选项（`user/group`、`socket`、`umask`、`seclabel`、`onrestart`、`critical`）**  
+   AE5i 的 SW/WS init.rc 实际只使用 `user root`，以上选项当前零使用；等有明确的第三方/通用固件需求再实现，避免无需求扩写。
+
+3. **完整 Wi‑Fi / wlan0 真驱动仿真**  
+   vexpress 内核无法加载 mach-gemini 的 `spsdc.ko`/`8733bs.ko`；不采用替换固件 `nw_control` 二进制的方式冒充硬件。当前只保留审计与平台边界记录；真正的 Wi‑Fi 需单独立项评估虚拟 Wi‑Fi 硬件后端/内核方案。已知现象：停止 `nwserver` 时 v025 Launcher 会触发 `WifiManager.cpp:546 getSupplicantApAttr` 断言，探针已改用 `logserver` 做 ctl 测试。
+
+## 不做
+
+- **原厂 Linux 4.9.217 mach-gemini 内核 / QEMU machine 移植**：成本过高且当前用户态/插件路线已覆盖主要目标；除非必须运行原厂 `.ko`/内核态动作，否则不启动。

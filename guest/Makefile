@@ -50,6 +50,7 @@ $(BUILD)/obj/%.o: core/%.c include/ae5i_sim_plugin.h | $(BUILD)
 
 $(BUILD)/obj/%_plugin.o: plugins/%/*_plugin.c include/ae5i_sim_plugin.h include/sim_common.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
+$(BUILD)/obj/cfcp_plugin.o: plugins/cfcp/cfcp_state.h
 
 manifests: $(MANIFESTS) | $(OUT)/triggers
 	@rm -f $(OUT)/triggers/*.json

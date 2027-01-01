@@ -12,6 +12,9 @@ $CC -O1 -Wall -Wextra -std=gnu11 -I "$ROOT/guest" -I "$ROOT/guest/init" \
 $CC -O1 -Wall -Wextra -std=gnu11 -I "$ROOT/guest" -I "$ROOT/guest/init" \
   "$ROOT/tests/host/test_init_rc.c" "$ROOT/guest/init/init_rc.c" \
   -o "$OUT/test_init_rc"
+$CC -O1 -Wall -Wextra -std=gnu11 -I "$ROOT/guest/plugins/cfcp" \
+  "$ROOT/tests/host/test_cfcp.c" -o "$OUT/test_cfcp"
 
 "$OUT/test_props"
 "$OUT/test_init_rc"
+"$OUT/test_cfcp"
