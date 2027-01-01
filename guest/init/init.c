@@ -21,6 +21,7 @@
 #include <poll.h>
 
 #include "init_rc.h"
+#include "prop_service.h"
 
 #define BINDERFS_MAX_NAME 255
 struct binderfs_device {
@@ -78,7 +79,9 @@ static const char *base_env[] = {
     "PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/bin:/usr/local/qt/bin:/application/bin",
     "HOME=/root",
     "LD_LIBRARY_PATH=/media/flash/nvm/lib:/lib:/usr/lib:/usr/local/lib:/usr/local/qt/lib:/system/lib:/system/qt/lib:/application/lib:/apps/lib:/application/lib/module/default:/application/lib/module",
-    "LD_PRELOAD=/lib/fakeprop.so /lib/ipcshim.so",
+    /* 平台环境：LD_PRELOAD 在 main 中按服务重建（fakeprop 已下线，属性由 qinit 的原生属性服务提供）。
+     * SDK_LATE_START / SDK_STEP1_START / HOSTAPD_* 等固件专属 setenv 只来自固件 init.rc，
+     * 不再放在通用 base_env（旧版 fallback 无 init.rc 时才临时注入，见 apply_legacy_firmware_env）。 */
     "QT_QPA_PLATFORM=linuxfb",
     "QT_QPA_PLATFORM_PLUGIN_PATH=/usr/local/qt/plugins",
     "QT_QPA_DFB_ENHANCE=2",
@@ -96,11 +99,16 @@ static const char *base_env[] = {
     "USE_NEW_MAIN_AUDIO_SOURCE_MANAGEMENT=1",
     "SHOW_GEMINI_TIMESTAMP=0",
     "LD_HWCAP_MASK=0x00000000",
+    "AE5_CFCP_SIM=1",
+    NULL
+};
+
+/* 仅当固件没有 init.rc（旧包/裁剪包）走 legacy 启动路径时，才补这些原本在 init.rc service 块里的变量 */
+static const char *legacy_firmware_env[] = {
     "SDK_LATE_START=init.svc.bluetooth_server;init.svc.asserver;init.svc.vsserver",
     "SDK_STEP1_START=init.svc.servicemanager;init.svc.resourcemanager",
     "HOSTAPD_OPTIMIZE_CONFIG_ACCELERATE_AP_STA_CONNECTION=Y",
     "PEER_DEV_STORE_FILE=/media/flash/nvm/peer_devices.txt",
-    "AE5_CFCP_SIM=1",
     NULL
 };
 
@@ -112,7 +120,13 @@ static int nenv = 0;
 static rc_config_t g_rc;
 static int g_rc_active = 0;
 static pid_t g_launcher_pid = -1;
-static const char *g_platform_preload = "/lib/fakeprop.so /lib/ipcshim.so";
+/* 平台边界预加载：只剩 ipcshim（binder/ipc 仿真）。fakeprop 已下线——属性走 qinit 原生属性服务 +
+ * 固件自带 libcutils.so 读写 /dev/__properties__，与真机一致。 */
+static const char *g_platform_preload = "/lib/ipcshim.so";
+
+/* 原生属性服务（原厂 init 的职责：/dev/__properties__ + /dev/socket/property_service） */
+static prop_service_t g_prop;
+static int g_prop_ready = 0;
 
 static void addenv(const char *s);
 static void set_env_kv(char *arr[], int *count, int max_count, const char *key, const char *val) {
@@ -214,9 +228,9 @@ static void build_service_env(const rc_service_t *svc, char *out[], int max_out)
     }
 
     /* 3. LD_PRELOAD：
-     *    - Launcher：模拟器核心插件桥 + 固件自带 LD_PRELOAD + 平台 fakeprop/ipcshim
-     *    - 其它服务：OTA hook（仅仿真宿主机捕捉触发） + 固件自带 LD_PRELOAD + 平台 fakeprop/ipcshim
-     */
+     *    - Launcher：模拟器核心插件桥 + 固件自带 LD_PRELOAD + 平台 ipcshim
+     *    - 其它服务：OTA hook（仅仿真宿主机捕捉触发） + 固件自带 LD_PRELOAD + 平台 ipcshim
+     *    （属性 DID NOT 走 preload：固件自带 libcutils.so 直接读写 qinit 建立的 /dev/__properties__） */
     char preload[1024];
     preload[0] = '\0';
     if (is_launcher) {
@@ -453,87 +467,348 @@ static void qsleep(int ms) {
 }
 
 static pid_t run_bg(const char *name, const char *path, const char *logpath);
+static void copyfile(const char *src, const char *dst);
 
 static void rc_exec_trigger(const char *trigger_name);
 static void rc_set_prop(const char *key, const char *val);
 static pid_t rc_start_service(const char *name);
+static int rc_stop_service(const char *name);
+static int rc_restart_service(const char *name);
 static void rc_class_start(const char *cls);
+static void rc_class_stop(const char *cls);
+static void rc_run_action_cmds(rc_action_t *act);
+static void qinit_publish_service_state(const char *svc_name, const char *state);
+static int on_ctl_request(void *ud, const char *action, const char *service);
+static void on_property_changed(void *ud, const char *name, const char *value);
 
-static int is_sim_skipped_service(const char *name) {
-    /* 串口 console / 看门狗宠物在模拟器里已有宿主机制接管或无硬件节点，避免抢占 console/无限报错 */
-    return strcmp(name, "console") == 0 ||
-           strcmp(name, "watchdog_pet") == 0 ||
-           strcmp(name, "readbtchip") == 0;
+/* ---- 属性变化 → init.rc "on property:" 动作派发 ----
+ * 外部进程 setprop（经 /dev/socket/property_service）与 init.rc 自己的 setprop 统一走属性服务；
+ * 属性变化先入队再在最外层 drain，动作里的 setprop 只会继续入队，不会递归爆栈。 */
+#define PROP_ACT_QUEUE_MAX 128
+static int g_prop_act_queue[PROP_ACT_QUEUE_MAX];
+static int g_prop_act_queue_n = 0;
+static int g_prop_act_draining = 0;
+
+static void enqueue_prop_actions(const char *name, const char *value) {
+    for (int i = 0; i < g_rc.nactions; ++i) {
+        if (!rc_action_matches_property(&g_rc.actions[i], name, value)) continue;
+        if (g_prop_act_queue_n < PROP_ACT_QUEUE_MAX) {
+            g_prop_act_queue[g_prop_act_queue_n++] = i;
+        } else {
+            logmsg("[qinit] prop action queue full, dropping triggered action\n");
+        }
+    }
 }
 
-static int is_sim_skipped_exec(const rc_cmd_t *cmd) {
-    if (cmd->argc <= 0) return 1;
-    /* sys_setup.sh 会试图 swapon zram0 / overlay /system/etc（模拟器内核/根文件系统不同） */
-    for (int i = 0; i < cmd->argc; ++i) {
-        if (strstr(cmd->args[i], "sys_setup.sh") || strstr(cmd->args[i], "launcherAdj.sh")) return 1;
+static void drain_prop_actions(void) {
+    if (g_prop_act_draining) return;
+    g_prop_act_draining = 1;
+    while (g_prop_act_queue_n > 0) {
+        int idx = g_prop_act_queue[0];
+        g_prop_act_queue_n--;
+        memmove(&g_prop_act_queue[0], &g_prop_act_queue[1], (size_t)g_prop_act_queue_n * sizeof(int));
+        if (idx >= 0 && idx < g_rc.nactions) rc_run_action_cmds(&g_rc.actions[idx]);
     }
-    return 0;
+    g_prop_act_draining = 0;
+}
+
+static void on_property_changed(void *ud, const char *name, const char *value) {
+    (void)ud;
+    enqueue_prop_actions(name, value);
+    drain_prop_actions();
+}
+
+/* 把服务状态发布到 init.svc.<name>（原厂 init 行为；固件 libappframework/libexesvc 依赖它判断服务是否在跑）。 */
+static void qinit_publish_service_state(const char *svc_name, const char *state) {
+    if (!g_rc_active || !g_prop_ready || !svc_name || !state) return;
+    char pname[96];
+    snprintf(pname, sizeof pname, "init.svc.%s", svc_name);
+    int r = prop_service_set(&g_prop, pname, state, 1);
+    if (r != 0) {
+        char msg[200];
+        snprintf(msg, sizeof msg, "[qinit] publish %s=%s failed (%d)\n", pname, state, r);
+        logmsg(msg);
+    }
+}
+
+/* ctl.start / ctl.stop / ctl.restart 的属性服务回调 */
+static int on_ctl_request(void *ud, const char *action, const char *service) {
+    (void)ud;
+    if (!service || !*service) return -1;
+    if (strcmp(action, "start") == 0) {
+        return rc_start_service(service) > 0 ? 0 : -1;
+    } else if (strcmp(action, "stop") == 0) {
+        return rc_stop_service(service);
+    } else if (strcmp(action, "restart") == 0) {
+        (void)rc_stop_service(service);
+        return rc_start_service(service) > 0 ? 0 : -1;
+    }
+    return -1;
+}
+
+/* 原厂 init 会拉起这些服务，但模拟器没有对应硬件/宿主接管：显式列出原因，不静默跳过。 */
+static const char *sim_skip_service_reason(const char *name) {
+    if (strcmp(name, "console") == 0) return "serial console is owned by host console log";
+    if (strcmp(name, "watchdog_pet") == 0) return "no /dev/watchdog in QEMU (host watchdog not needed)";
+    if (strcmp(name, "readbtchip") == 0) return "BT/WiFi chip probe (chipcheck) targets real hardware";
+    return NULL;
+}
+
+/* exec 白名单式跳过：只匹配精确路径，避免将来别的固件脚本被 substring 误伤。 */
+static const char *sim_skip_exec_reason(const rc_cmd_t *cmd) {
+    for (int i = 0; i < cmd->argc; ++i) {
+        if (strcmp(cmd->args[i], "/sbin/sys_setup.sh") == 0)
+            return "/sbin/sys_setup.sh (zram/overlay/system-panic setup differs under QEMU)";
+        if (strcmp(cmd->args[i], "/sbin/launcherAdj.sh") == 0)
+            return "/sbin/launcherAdj.sh (process priority/oops tuning for real kernel, no-op in QEMU)";
+    }
+    return NULL;
+}
+
+static void rc_log_skip(const char *what, const char *detail) {
+    char msg[512];
+    snprintf(msg, sizeof msg, "[qinit] rc skip: %s %s\n", what, detail ? detail : "");
+    logmsg(msg);
+}
+
+/* Android init 支持命令参数里的 ${prop} 展开；这里在动作执行时按当前属性值替换。 */
+static void expand_props(const char *in, char *out, size_t cap) {
+    size_t o = 0;
+    const char *p = in;
+    while (*p && o + 1 < cap) {
+        if (p[0] == '$' && p[1] == '{') {
+            const char *end = strchr(p + 2, '}');
+            if (end) {
+                char key[64];
+                size_t klen = (size_t)(end - (p + 2));
+                if (klen >= sizeof key) klen = sizeof key - 1;
+                memcpy(key, p + 2, klen);
+                key[klen] = '\0';
+                char val[PROP_VALUE_MAX];
+                val[0] = '\0';
+                if (g_prop_ready) {
+                    prop_service_get(&g_prop, key, val, sizeof val);
+                } else {
+                    const char *v = rc_get_prop(&g_rc, key);
+                    if (v) snprintf(val, sizeof val, "%s", v);
+                }
+                size_t vl = strlen(val);
+                if (o + vl >= cap - 1) vl = cap - 1 - o;
+                memcpy(out + o, val, vl);
+                o += vl;
+                p = end + 1;
+                continue;
+            }
+        }
+        out[o++] = *p++;
+    }
+    out[o] = '\0';
+}
+
+/* 执行 rc 的 exec 命令并限时（原厂 init 是同步等 exec 子进程退出；模拟器加 5s 上限防止固件硬件工具卡死）。 */
+static int run_cmd_timeout(char *const argv[], int timeout_ms) {
+    pid_t p = fork();
+    if (p == 0) {
+        int nfd = open("/dev/null", O_RDONLY);
+        if (nfd >= 0) { dup2(nfd, 0); if (nfd > 0) close(nfd); }
+        execv(argv[0], argv);
+        dprintf(2, "[qinit] rc exec %s failed: %s\n", argv[0], strerror(errno));
+        _exit(127);
+    }
+    if (p < 0) return -1;
+    int waited = 0;
+    for (;;) {
+        int st = 0;
+        pid_t r = waitpid(p, &st, WNOHANG);
+        if (r == p) {
+            if (WIFEXITED(st)) return WEXITSTATUS(st);
+            if (WIFSIGNALED(st)) return -WTERMSIG(st);
+            return -1;
+        }
+        if (waited >= timeout_ms) {
+            kill(p, SIGKILL);
+            waitpid(p, &st, 0);
+            return -2;
+        }
+        usleep(20000);
+        waited += 20;
+    }
+}
+
+/* write 命令只允许写模拟器自己的 /proc/sys、/sys、/tmp，避免固件脚本改坏 QEMU 宿主可见状态 */
+static void rc_write_sysfs(const char *path, const char *data) {
+    if (!(strncmp(path, "/proc/sys/", 10) == 0 || strncmp(path, "/sys/", 5) == 0 || strncmp(path, "/tmp/", 5) == 0)) {
+        rc_log_skip("write(denied path)", path);
+        return;
+    }
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        char msg[256];
+        snprintf(msg, sizeof msg, "[qinit] rc write %s failed: %s\n", path, strerror(errno));
+        logmsg(msg);
+        return;
+    }
+    ssize_t w = write(fd, data, strlen(data));
+    (void)w;
+    close(fd);
 }
 
 static void rc_run_action_cmds(rc_action_t *act) {
+    if (!act) return;
     for (int i = 0; i < act->ncmds; ++i) {
         rc_cmd_t *cmd = &act->cmds[i];
-        if (strcmp(cmd->verb, "start") == 0 && cmd->argc >= 1) {
-            if (!is_sim_skipped_service(cmd->args[0])) {
-                rc_start_service(cmd->args[0]);
+        /* 参数先做 ${prop} 展开（不改写原始 cmds，每次执行都按当前属性值重新展开） */
+        char argbuf[RC_MAX_ARGS][256];
+        char *xargs[RC_MAX_ARGS + 1];
+        int xc = 0;
+        for (int k = 0; k < cmd->argc && k < RC_MAX_ARGS; ++k) {
+            expand_props(cmd->args[k], argbuf[k], sizeof argbuf[k]);
+            xargs[xc++] = argbuf[k];
+        }
+        xargs[xc] = NULL;
+        const char *v = cmd->verb;
+
+        if (strcmp(v, "start") == 0 && xc >= 1) {
+            const char *skip = sim_skip_service_reason(xargs[0]);
+            if (skip) {
+                char d[200];
+                snprintf(d, sizeof d, "start %s (%s)", xargs[0], skip);
+                rc_log_skip("service", d);
+            } else {
+                rc_start_service(xargs[0]);
             }
-        } else if (strcmp(cmd->verb, "class_start") == 0 && cmd->argc >= 1) {
-            rc_class_start(cmd->args[0]);
-        } else if (strcmp(cmd->verb, "setprop") == 0 && cmd->argc >= 2) {
-            rc_set_prop(cmd->args[0], cmd->args[1]);
-        } else if (strcmp(cmd->verb, "trigger") == 0 && cmd->argc >= 1) {
-            rc_exec_trigger(cmd->args[0]);
-        } else if (strcmp(cmd->verb, "export") == 0 && cmd->argc >= 2) {
-            rc_set_export(&g_rc, cmd->args[0], cmd->args[1]);
-            if (strcmp(cmd->args[0], "LATERC") != 0) {
-                /* 保留模拟器虚拟显示后端适配（vexpress 无真实 DirectFB 硬件与 VT 切换），
-                 * 其余来自 init.*.rc 的 export 原样生效。 */
-                if (strcmp(cmd->args[0], "QT_QPA_PLATFORM") == 0) {
-                    /* keep linuxfb platform plugin for QEMU /dev/fb0 */
-                } else if (strcmp(cmd->args[0], "DFBARGS") == 0 && !strstr(cmd->args[1], "no-vt")) {
+        } else if (strcmp(v, "stop") == 0 && xc >= 1) {
+            rc_stop_service(xargs[0]);
+        } else if (strcmp(v, "restart") == 0 && xc >= 1) {
+            rc_restart_service(xargs[0]);
+        } else if (strcmp(v, "class_start") == 0 && xc >= 1) {
+            rc_class_start(xargs[0]);
+        } else if (strcmp(v, "class_stop") == 0 && xc >= 1) {
+            rc_class_stop(xargs[0]);
+        } else if (strcmp(v, "setprop") == 0 && xc >= 2) {
+            rc_set_prop(xargs[0], xargs[1]);
+        } else if (strcmp(v, "trigger") == 0 && xc >= 1) {
+            rc_exec_trigger(xargs[0]);
+        } else if (strcmp(v, "export") == 0 && xc >= 2) {
+            rc_set_export(&g_rc, xargs[0], xargs[1]);
+            if (strcmp(xargs[0], "LATERC") != 0) {
+                /* 平台显示边界：真机走 Qt directfb；QEMU 只有 /dev/fb0 + linuxfb，故忽略
+                 * init.gui.rc 里 QT_QPA_PLATFORM=directfb 的覆盖（启动日志 platform-adapt 会写明）；
+                 * DFBARGS 追加 no-vt 同理。其余 export 原样生效。 */
+                if (strcmp(xargs[0], "QT_QPA_PLATFORM") == 0) {
+                    /* keep linuxfb */
+                } else if (strcmp(xargs[0], "DFBARGS") == 0 && !strstr(xargs[1], "no-vt")) {
                     char dfb[640];
-                    snprintf(dfb, sizeof(dfb), "%s,no-vt", cmd->args[1]);
+                    snprintf(dfb, sizeof(dfb), "%s,no-vt", xargs[1]);
                     set_env_kv(envp, &nenv, 128, "DFBARGS", dfb);
                 } else {
-                    set_env_kv(envp, &nenv, 128, cmd->args[0], cmd->args[1]);
+                    set_env_kv(envp, &nenv, 128, xargs[0], xargs[1]);
                 }
             }
-        } else if (strcmp(cmd->verb, "mkdir") == 0 && cmd->argc >= 1) {
-            mkdir_parents(cmd->args[0]);
-        } else if (strcmp(cmd->verb, "exec") == 0 && cmd->argc >= 1) {
-            if (!is_sim_skipped_exec(cmd)) {
+        } else if (strcmp(v, "mkdir") == 0 && xc >= 1) {
+            mkdir_parents(xargs[0]);
+        } else if (strcmp(v, "exec") == 0 && xc >= 1) {
+            const char *skip = sim_skip_exec_reason(cmd);
+            if (skip) {
+                rc_log_skip("exec", skip);
+            } else {
                 char *argv[RC_MAX_ARGS + 1];
-                int ac = 0;
-                for (int j = 0; j < cmd->argc && ac < RC_MAX_ARGS; ++j) argv[ac++] = cmd->args[j];
-                argv[ac] = NULL;
-                run_net_cmd(argv);
+                for (int k = 0; k < xc; ++k) argv[k] = xargs[k];
+                argv[xc] = NULL;
+                int rc = run_cmd_timeout(argv, 5000);
+                if (rc != 0) {
+                    char msg[320];
+                    snprintf(msg, sizeof msg, "[qinit] rc exec %s -> %s (%d)\n", xargs[0],
+                             rc == -2 ? "timeout" : "nonzero", rc);
+                    logmsg(msg);
+                }
             }
+        } else if (strcmp(v, "write") == 0 && xc >= 2) {
+            char data[512];
+            size_t dl = 0;
+            for (int k = 1; k < xc && dl + 2 < sizeof data; ++k) {
+                if (k > 1) data[dl++] = ' ';
+                size_t al = strlen(xargs[k]);
+                if (dl + al >= sizeof data - 1) al = sizeof data - 1 - dl;
+                memcpy(data + dl, xargs[k], al);
+                dl += al;
+            }
+            data[dl] = '\0';
+            rc_write_sysfs(xargs[0], data);
+        } else if (strcmp(v, "chmod") == 0 && xc >= 2) {
+            unsigned long mode = strtoul(xargs[0], NULL, 8);
+            if (chmod(xargs[1], (mode_t)mode) != 0) rc_log_skip("chmod failed", xargs[1]);
+        } else if (strcmp(v, "chown") == 0 && xc >= 3) {
+            char *e1 = NULL, *e2 = NULL;
+            long uid = strtol(xargs[0], &e1, 10);
+            long gid = strtol(xargs[1], &e2, 10);
+            if (e1 && *e1 == '\0' && e2 && *e2 == '\0') {
+                if (chown(xargs[2], (uid_t)uid, (gid_t)gid) != 0) rc_log_skip("chown failed", xargs[2]);
+            } else {
+                rc_log_skip("chown(non-numeric names ignored)", xargs[2]);
+            }
+        } else if (strcmp(v, "symlink") == 0 && xc >= 2) {
+            unlink(xargs[1]);
+            if (symlink(xargs[0], xargs[1]) != 0) rc_log_skip("symlink failed", xargs[1]);
+        } else if (strcmp(v, "copy") == 0 && xc >= 2) {
+            copyfile(xargs[0], xargs[1]);
+        } else if (strcmp(v, "msleep") == 0 && xc >= 1) {
+            long ms = strtol(xargs[0], NULL, 10);
+            if (ms > 0) {
+                if (ms > 5000) ms = 5000;
+                usleep((useconds_t)ms * 1000);
+            }
+        } else if (strcmp(v, "wait") == 0 && xc >= 1) {
+            long timeout = xc >= 2 ? strtol(xargs[1], NULL, 10) : 1000;
+            if (timeout > 5000) timeout = 5000;
+            long waited = 0;
+            while (access(xargs[0], F_OK) != 0 && waited < timeout) { usleep(20000); waited += 20; }
+            if (access(xargs[0], F_OK) != 0) rc_log_skip("wait timeout", xargs[0]);
+        } else if (strcmp(v, "hostname") == 0 && xc >= 1) {
+            int hf = open("/proc/sys/kernel/hostname", O_WRONLY | O_CLOEXEC);
+            if (hf >= 0) {
+                ssize_t w = write(hf, xargs[0], strlen(xargs[0]));
+                (void)w;
+                close(hf);
+            }
+        } else if (strcmp(v, "insmod") == 0 || strcmp(v, "mount") == 0 || strcmp(v, "ifup") == 0 ||
+                   strcmp(v, "rm") == 0 || strcmp(v, "rmdir") == 0 || strcmp(v, "mknod") == 0 ||
+                   strcmp(v, "chroot") == 0 || strcmp(v, "load_persist_props") == 0 ||
+                   strcmp(v, "verity_load_state") == 0 || strcmp(v, "update_linker_config") == 0 ||
+                   strcmp(v, "restorecon") == 0 || strcmp(v, "restorecon_recursive") == 0) {
+            char detail[300];
+            snprintf(detail, sizeof detail, "%s %s", v, xc > 0 ? xargs[0] : "");
+            rc_log_skip("platform-cmd", detail);
+        } else {
+            char detail[200];
+            snprintf(detail, sizeof detail, "%s (unsupported verb)", v);
+            rc_log_skip("unknown", detail);
         }
-        /* insmod / write / ifup / mount 由模拟器内核与平台初始化接管，避免破坏 vexpress 环境 */
     }
 }
 
 static void rc_exec_trigger(const char *trigger_name) {
     if (!trigger_name || !*trigger_name) return;
     if (strcmp(trigger_name, "sdk_laterc") == 0 || strcmp(trigger_name, "app_laterc") == 0) {
+        /* LATERC 文件本身是标准 rc 语法（on sdk_laterc / on app_laterc + export）；交给同一解析器，
+         * 随后按 trigger 正常执行，不再用单独的行解析器。 */
         const char *laterc = rc_get_export(&g_rc, "LATERC");
         if (laterc && *laterc) {
             char msg[256];
-            snprintf(msg, sizeof(msg), "[qinit] rc trigger %s -> load %s\n", trigger_name, laterc);
+            snprintf(msg, sizeof(msg), "[qinit] rc laterc: parse %s for trigger %s\n", laterc, trigger_name);
             logmsg(msg);
-            load_laterc_file(laterc);
+            if (rc_load_file(&g_rc, laterc, 0) != 0) {
+                char em[256];
+                snprintf(em, sizeof em, "[qinit] rc laterc: %s missing\n", laterc);
+                logmsg(em);
+            }
         }
-        return;
     }
     char msg[160];
     snprintf(msg, sizeof(msg), "[qinit] rc trigger %s\n", trigger_name);
     logmsg(msg);
-    for (int i = 0; i < g_rc.nactions; ++i) {
+    int nact = g_rc.nactions; /* 快照：执行过程中新增的 action 留给后续 trigger */
+    for (int i = 0; i < nact; ++i) {
         rc_action_t *a = &g_rc.actions[i];
         if (a->kind == RC_ACT_TRIGGER && strcmp(a->name, trigger_name) == 0) {
             rc_run_action_cmds(a);
@@ -543,16 +818,23 @@ static void rc_exec_trigger(const char *trigger_name) {
 
 static void rc_set_prop(const char *key, const char *val) {
     if (!key || !*key || !val) return;
-    int changed = rc_set_prop_val(&g_rc, key, val);
     char msg[256];
-    snprintf(msg, sizeof(msg), "[qinit] rc setprop %s=%s (changed=%d)\n", key, val, changed);
+    snprintf(msg, sizeof(msg), "[qinit] rc setprop %s=%s\n", key, val);
     logmsg(msg);
-    if (changed <= 0) return;
-    for (int i = 0; i < g_rc.nactions; ++i) {
-        rc_action_t *a = &g_rc.actions[i];
-        if (a->kind == RC_ACT_PROPERTY && strcmp(a->name, key) == 0 && strcmp(a->prop_val, val) == 0) {
-            rc_run_action_cmds(a);
+    if (g_prop_ready) {
+        /* 走属性服务：写 /dev/__properties__ 并通过回调触发 on property: 动作（含 ctl.* 指令） */
+        int r = prop_service_set(&g_prop, key, val, 1);
+        if (r != 0) {
+            char em[256];
+            snprintf(em, sizeof em, "[qinit] rc setprop %s rejected (%d): %s\n", key, r, g_prop.last_reject);
+            logmsg(em);
         }
+        return;
+    }
+    int changed = rc_set_prop_val(&g_rc, key, val);
+    if (changed > 0) {
+        enqueue_prop_actions(key, val);
+        drain_prop_actions();
     }
 }
 
@@ -607,11 +889,16 @@ static pid_t rc_start_service(const char *name) {
     free_env_list(svc_env);
     svc->pid = p;
     svc->started = 1;
+    svc->restart_at = 0.0;
+    svc->last_start_at = mono_sec();
     if (strcmp(name, "Launcher") == 0) g_launcher_pid = p;
 
     char msg[256];
     snprintf(msg, sizeof(msg), "[qinit] started %s pid=%d\n", name, p);
     logmsg(msg);
+
+    /* 原厂 init 在服务启动后把 init.svc.<name> 置为 running（固件用 getprop 等待服务就绪） */
+    qinit_publish_service_state(name, "running");
 
     /* 核心服务之间稍作让步，确保 servicemanager 先注册好 Binder */
     if (strcmp(name, "servicemanager") == 0) usleep(150000);
@@ -619,14 +906,65 @@ static pid_t rc_start_service(const char *name) {
     return p;
 }
 
+static int rc_stop_service(const char *name) {
+    rc_service_t *svc = rc_find_service(&g_rc, name);
+    if (!svc) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "[qinit] rc stop %s: not declared in init.rc\n", name);
+        logmsg(msg);
+        return -1;
+    }
+    svc->restart_at = 0.0;
+    svc->started = 0;
+    if (svc->pid > 0) {
+        pid_t p = svc->pid;
+        kill(p, SIGKILL);
+        int st = 0;
+        waitpid(p, &st, 0);
+        svc->pid = -1;
+        if (strcmp(name, "Launcher") == 0) g_launcher_pid = -1;
+        char msg[160];
+        snprintf(msg, sizeof msg, "[qinit] stopped %s (pid=%d)\n", name, (int)p);
+        logmsg(msg);
+    }
+    qinit_publish_service_state(name, "stopped");
+    return 0;
+}
+
+static int rc_restart_service(const char *name) {
+    rc_service_t *svc = rc_find_service(&g_rc, name);
+    if (!svc) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "[qinit] rc restart %s: not declared in init.rc\n", name);
+        logmsg(msg);
+        return -1;
+    }
+    (void)rc_stop_service(name);
+    return rc_start_service(name) > 0 ? 0 : -1;
+}
+
 static void rc_class_start(const char *cls) {
     if (!cls || !*cls) return;
     for (int i = 0; i < g_rc.nservices; ++i) {
         rc_service_t *svc = &g_rc.services[i];
         if (svc->disabled) continue;
-        if (strcmp(svc->cls, cls) == 0 && !is_sim_skipped_service(svc->name)) {
-            rc_start_service(svc->name);
+        if (strcmp(svc->cls, cls) != 0) continue;
+        const char *skip = sim_skip_service_reason(svc->name);
+        if (skip) {
+            char d[200];
+            snprintf(d, sizeof d, "class_start %s: %s (%s)", cls, svc->name, skip);
+            rc_log_skip("service", d);
+            continue;
         }
+        rc_start_service(svc->name);
+    }
+}
+
+static void rc_class_stop(const char *cls) {
+    if (!cls || !*cls) return;
+    for (int i = 0; i < g_rc.nservices; ++i) {
+        rc_service_t *svc = &g_rc.services[i];
+        if (strcmp(svc->cls, cls) == 0 && svc->pid > 0) rc_stop_service(svc->name);
     }
 }
 
@@ -637,34 +975,55 @@ static void rc_reap_services(void) {
         if (svc->pid > 0) {
             int st = 0;
             pid_t r = waitpid(svc->pid, &st, WNOHANG);
-            if (r == svc->pid) {
-                int sig = WIFSIGNALED(st) ? WTERMSIG(st) : 0;
-                int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-                char fb[192];
-                snprintf(fb, sizeof fb, "[qinit] %s exited signal=%d code=%d\n", svc->name, sig, code);
-                logmsg(fb);
-                if (strcmp(svc->name, "Launcher") == 0) {
-                    dump_log_tail("launcher.log", svc->logpath, 1400);
-                    int mf = open("/tmp/sp/log/launcher-exit", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-                    if (mf >= 0) {
-                        char mb[128];
-                        int ml = snprintf(mb, sizeof mb, "signal=%d code=%d\n", sig, code);
-                        write(mf, mb, (size_t)ml);
-                        close(mf);
-                    }
-                    g_launcher_pid = -1;
+            if (r != svc->pid) continue;
+            int sig = WIFSIGNALED(st) ? WTERMSIG(st) : 0;
+            int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+            char fb[192];
+            snprintf(fb, sizeof fb, "[qinit] %s exited signal=%d code=%d\n", svc->name, sig, code);
+            logmsg(fb);
+            if (strcmp(svc->name, "Launcher") == 0) {
+                dump_log_tail("launcher.log", svc->logpath, 1400);
+                int mf = open("/tmp/sp/log/launcher-exit", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (mf >= 0) {
+                    char mb[128];
+                    int ml = snprintf(mb, sizeof mb, "signal=%d code=%d\n", sig, code);
+                    write(mf, mb, (size_t)ml);
+                    close(mf);
                 }
-                svc->pid = -1;
-                if (!svc->oneshot && svc->started) {
-                    /* Launcher 崩溃后不无限高频刷屏，仅非崩溃或 2s 后按原厂策略重拉（毒固件崩溃日志保留） */
-                    if (strcmp(svc->name, "Launcher") == 0 && svc->crash_count >= 1) {
-                        svc->restart_at = 0.0;
-                    } else {
-                        svc->crash_count++;
-                        svc->restart_at = now + 2.0;
-                    }
-                }
+                g_launcher_pid = -1;
             }
+            svc->pid = -1;
+            svc->last_exit_at = now;
+            svc->last_exit_signal = sig;
+            svc->last_exit_code = code;
+            qinit_publish_service_state(svc->name, "stopped");
+            if (svc->oneshot) {
+                svc->started = 0;
+                continue;
+            }
+            if (!svc->started) continue; /* 被 stop 停掉的：不自动重启 */
+
+            /* 原厂 init 式 crash-loop 保护：4 分钟内最多重启 4 次，之后置 disabled；退避 1/2/4/8s。
+             * 不再对 Launcher 做“只许重启一次”的人为限制——毒固件的反复崩溃是真实行为，必须保留。 */
+            if (svc->first_crash_at <= 0.0 || now - svc->first_crash_at > 240.0) {
+                svc->first_crash_at = now;
+                svc->crash_count = 0;
+            }
+            svc->crash_count++;
+            if (svc->crash_count > 4) {
+                svc->restart_at = 0.0;
+                char cb[224];
+                snprintf(cb, sizeof cb, "[qinit] %s crashed %d times in 4min, disabled (crash loop)\n",
+                         svc->name, svc->crash_count);
+                logmsg(cb);
+                continue;
+            }
+            double delay = 1.0;
+            for (int k = 1; k < svc->crash_count && delay < 8.0; ++k) delay *= 2.0;
+            svc->restart_at = now + delay;
+            char rb[224];
+            snprintf(rb, sizeof rb, "[qinit] %s restart in %.0fs (crash %d of 4)\n", svc->name, delay, svc->crash_count);
+            logmsg(rb);
         } else if (svc->restart_at > 0.0 && now >= svc->restart_at) {
             svc->restart_at = 0.0;
             rc_start_service(svc->name);
@@ -1328,6 +1687,77 @@ static pid_t run_bg(const char *name, const char *path, const char *logpath) {
     return run_bg_env(name, path, logpath, envp);
 }
 
+/* ---- 原生属性服务（原厂 init 职责）----
+ * /dev/__properties__ 由 qinit 按固件 libcutils 的 trie 布局现建（覆盖原 static __properties__.bin），
+ * /dev/socket/property_service 按 prop_msg 协议接收固件进程的 setprop。 */
+static void setup_property_service(void) {
+    const uint32_t area_size = 0x20000; /* 128KB：原厂 20KB 对持久化属性偏紧，客户端按 fstat 自动适配 */
+    if (prop_service_init(&g_prop, "/dev/__properties__", PROP_SOCKET_PATH, area_size,
+                          on_ctl_request, on_property_changed, NULL) != 0) {
+        logmsg("[qinit] FATAL-ish: property service init failed, firmware property calls will fail\n");
+        return;
+    }
+    g_prop_ready = 1;
+    int n = prop_service_load_file(&g_prop, "/default.prop");
+    if (n < 0) logmsg("[qinit] property: /default.prop missing\n");
+    (void)prop_service_load_file(&g_prop, "/system/default.prop");
+    (void)prop_service_load_file(&g_prop, "/system/build.prop");
+    int np = prop_service_load_persist(&g_prop);
+    char b[224];
+    snprintf(b, sizeof b, "[qinit] property service: default.prop=%d persist=%d bytes_used=%u/%u\n",
+             n > 0 ? n : 0, np > 0 ? np : 0,
+             prop_area_bytes_used(&g_prop.area), (unsigned)(area_size - PROP_AREA_HDR_SIZE));
+    logmsg(b);
+}
+
+static void apply_legacy_firmware_env(void) {
+    for (int i = 0; legacy_firmware_env[i]; ++i) addenv(legacy_firmware_env[i]);
+}
+
+static void log_rc_warnings(void) {
+    if (g_rc.overflow > 0) {
+        char b[256];
+        snprintf(b, sizeof b, "[qinit] WARNING init.rc capacity overflow x%d (first: %s)\n",
+                 g_rc.overflow, g_rc.first_overflow);
+        logmsg(b);
+    }
+    if (g_rc.missing_imports > 0) {
+        char b[224];
+        snprintf(b, sizeof b, "[qinit] WARNING init.rc missing imports x%d (first: %s)\n",
+                 g_rc.missing_imports, g_rc.first_missing_import);
+        logmsg(b);
+    }
+    int unsup = 0;
+    char first[128] = "";
+    for (int i = 0; i < g_rc.nservices; ++i) {
+        rc_service_t *s = &g_rc.services[i];
+        if (s->unsupported_opts > 0) {
+            unsup += s->unsupported_opts;
+            if (!first[0]) snprintf(first, sizeof first, "%s.%s", s->name, s->first_unsupported);
+        }
+    }
+    if (unsup > 0) {
+        char b[256];
+        snprintf(b, sizeof b, "[qinit] WARNING init.rc service options not emulated x%d (first: %s)\n",
+                 unsup, first);
+        logmsg(b);
+    }
+}
+
+static int rc_has_trigger(const char *name) {
+    for (int i = 0; i < g_rc.nactions; ++i) {
+        if (g_rc.actions[i].kind == RC_ACT_TRIGGER && strcmp(g_rc.actions[i].name, name) == 0) return 1;
+    }
+    return 0;
+}
+
+/* 标准 Android 启动序列里 late-init/boot 在 init 之后触发；本固件自定义 init 在 early-boot 里
+ * trigger sdk-boot。若固件声明了标准触发块则一并执行，保证通用固件不丢启动阶段。 */
+static void rc_fire_standard_boot_triggers(void) {
+    if (rc_has_trigger("late-init")) rc_exec_trigger("late-init");
+    if (rc_has_trigger("boot")) rc_exec_trigger("boot");
+}
+
 static void copyfile(const char *src, const char *dst) {
     int in = open(src, O_RDONLY);
     if (in < 0) return;
@@ -1349,14 +1779,19 @@ int main(void) {
     int cfd = open("/dev/console", O_WRONLY);
     if (cfd >= 0) { dup2(cfd, 0); dup2(cfd, 1); dup2(cfd, 2); if (cfd > 2) close(cfd); }
     logmsg("[qinit] start\n");
+    /* 平台差异摘要（单一出口，便于区分“固件行为”与“QEMU 平台替代”）：不跑固件内核/驱动、无 WiFi/BT 芯片、
+     * 显示后端用 linuxfb 代替 directfb；网络为 virtio-net；以下服务/脚本因硬件不在而跳过。 */
+    logmsg("[qinit] platform-adapt: kernel=QEMU-vexpress(mach-gemini not run) display=linuxfb(fw directfb ignored)"
+           " net=virtio-net hw=sim-plugins skip=[sys_setup.sh,launcherAdj.sh,console,watchdog_pet,readbtchip]\n");
     mkdir("/tmp/sp", 0755); mkdir("/tmp/sp/config", 0755);
     mount_persistent_userdata();
 
     setup_binderfs();
     int chfd = open("/dev/chunkmem", O_RDWR | O_CREAT, 0666);
     if (chfd >= 0) close(chfd);
-    copyfile("/etc/__properties__.bin", "/dev/__properties__");
-    chmod("/dev/__properties__", 0444);
+    /* 原厂 init 职责：现建 /dev/__properties__（libcutils trie 格式）+ /dev/socket/property_service，
+     * 并加载 default.prop / persist.*。不再拷贝 platform/etc/__properties__.bin，也不再依赖 fakeprop。 */
+    setup_property_service();
 
     int fd = open("/proc/sys/kernel/hostname", O_WRONLY); if (fd >= 0) { write(fd, "AE5I", 4); close(fd); }
     fd = open("/proc/sys/kernel/randomize_va_space", O_WRONLY); if (fd >= 0) { write(fd, "0", 1); close(fd); }
@@ -1400,9 +1835,11 @@ int main(void) {
     } else {
         g_rc_active = 0;
         logmsg("[qinit] WARNING: /init.rc missing or empty, falling back to legacy boot\n");
+        apply_legacy_firmware_env();
         load_laterc_file("/usr/local/sdkinfo.rc");
         load_laterc_file("/application/appinfo.rc");
     }
+    if (g_rc_active) log_rc_warnings();
     build_launcher_env();
 
     logmsg("[qinit] devices check\n");
@@ -1433,6 +1870,7 @@ int main(void) {
             rc_exec_trigger("early-init");
             rc_exec_trigger("init");
             rc_exec_trigger("early-boot");
+            rc_fire_standard_boot_triggers();
             launcher_pid = g_launcher_pid;
             launcher_early = 1;
         } else {
@@ -1489,6 +1927,7 @@ int main(void) {
                 rc_exec_trigger("early-init");
                 rc_exec_trigger("init");
                 rc_exec_trigger("early-boot");
+                rc_fire_standard_boot_triggers();
                 launcher_pid = g_launcher_pid;
                 logmsg("[qinit] services_ready\n");
             } else {
@@ -1661,7 +2100,18 @@ int main(void) {
                 ui_pid = -1;
             }
         }
-        usleep(200000);
+        /* 主循环节拍：优先在属性服务 socket 上等待（有 setprop 立刻唤醒），否则 100ms 巡检 */
+        int pfd = g_prop_ready ? prop_service_fd(&g_prop) : -1;
+        if (pfd >= 0) {
+            struct pollfd pf;
+            pf.fd = pfd;
+            pf.events = POLLIN;
+            pf.revents = 0;
+            (void)poll(&pf, 1, 100);
+            prop_service_poll(&g_prop);
+        } else {
+            usleep(100000);
+        }
     }
     return 0;
 }

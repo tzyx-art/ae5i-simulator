@@ -13,8 +13,10 @@
 └───────────────────────────────┬────────────────────────────────────────────────────────────────┘
              QEMU 串口 2（/dev/ttyAMA2 ↔ /tmp/ae5i-ser2.sock）
 ┌───────────────────────────────┴──────────── guest（ARM Linux，所选固件）──────────────────────────┐
-│  裁剪版 init                                                                                    │
-│   · 开机动画 / bootlogo / 拉起固件服务 / Launcher（原厂应用层完全来自用户 BIN）                   │
+│  模拟器 init（补原厂 /init 的职责：解析 init.rc、管服务、维护属性）                              │
+│   · 解析固件 /init.rc（及 import）→ 按 service/setenv/on trigger/on property 启动与管理服务       │
+│   · /dev/__properties__（libcutils trie 布局）+ /dev/socket/property_service（ro/persist/ctl.*）  │
+│   · 开机动画 / bootlogo / spawn_simctl；原厂应用层完全来自用户 BIN                               │
 │   · spawn_simctl：独占 ttyAMA2，接收 CTRL/KEY/TRIGGER 原子写 /tmp/sp/{controls,ae5.key,trigger}   │
 │     推送 TELEMETRY（限速 ≥400ms/条，因为 115200 串口约 11KB/s）                                    │
 │  libae5i_sim_core.so（LD_PRELOAD 进 Launcher）                                                  │
@@ -31,7 +33,7 @@
 
 **不注入 SSH**：模拟器不再内置 dropbear、不生成 `authorized_keys`、不需要 `sim_ed25519`。`ttyAMA2` 由 init 独占用于 simctl（调试 shell 仍在 `ttyAMA1`）。
 
-**22 端口归属**：QEMU 只提供 lan9118 网卡与 `hostfwd tcp:127.0.0.1:2222-:22`。如果所加载固件用户态自带 sshd，则 2222 可连；否则端口不存在。这属于固件行为，不是模拟器能力。
+**22 端口归属**：QEMU 网络为 `virtio-net-device`（用户态 NAT，`hostfwd` 转发 2222/10086/10950/18080）。如果所加载固件用户态自带 sshd，则 2222 可连；否则端口不存在。这属于固件行为，不是模拟器能力。
 
 ## 2. 数据链路
 
@@ -68,20 +70,29 @@ telemetry：每 200ms 将信号表写 /tmp/sp/telemetry.env；init simctl 变化
 - 触发器分发：core 的 `trigger_dispatch_thread` 每 50ms 轮询 `{state_dir}/trigger`，解析 `seq plugin trigger arg`，按 seq 去重后调用插件 `on_trigger(trigger, arg)`。
 - 插件 manifest：`guest/plugins/<id>/manifest.json` 构建时复制到 `rootfs/triggers/<id>.json`，打包到 App 的 `Resources/sim-runtime/triggers/`，Host 启动时动态加载成按钮。
 
-## 4. init 流程（裁剪版）
+## 4. init 流程与属性服务
 
-1. mount proc/sys/dev/pts，建立 binderfs、`/dev/__properties__`，补齐 `/etc/machine-id` 等。
-2. 准备 `/tmp/sp` 状态目录；启动开机动画/bootlogo（来自固件资源）。
-3. 启动原厂 servicemanager/resourcemanager/pfc_server/vs_server 与 Launcher（来自用户 BIN 的 rootfs/spsdk/spapp）。
-4. `spawn_simctl()` 独占 `/dev/ttyAMA2`：raw + 非阻塞，逐行处理 `CTRL/KEY/TRIGGER/PING`，每 100ms 检查遥测快照并按 ≥400ms 限速推送 `TELEMETRY`。
-5. 调试串口 `/dev/ttyAMA1` 保留调试 shell；不再启动 dropbear，不再处理 `qssh=` 参数。
+模拟器 init（`guest/init/init.c`）只补原厂 `/init` 的职责，不猜固件行为。启动顺序：
+
+1. mount proc/sys/dev/pts → 9p 持久化 userdata → binderfs；建立 `/dev/__properties__`（运行时生成，见下）与 `/dev/socket/property_service`；加载 `/default.prop`（及 `system/*.prop` 若存在）与持久化的 `persist.*`。
+2. 解析固件 `/init.rc`（标准 `import` 递归）：service（setenv/class/disabled/oneshot/console/critical，user root/group root 等价）、`on <trigger>`、`on property:key=value|*` 动作命令。超过容量、缺失 import、未仿真 service 选项都会在启动日志告警，不静默丢弃。
+3. 按原厂序列执行 `early-init → init → early-boot`（固件内的 `trigger sdk-boot`、`sdk_laterc/app_laterc` 级联由 rc 命令本身驱动；若固件声明了 `late-init`/`boot` 也会补触发）。`sdk_laterc/app_laterc` 的 `LATERC` 文件走同一解析器，不再用单独行解析。
+4. 服务设置来自固件 service 块（setenv/LD_PRELOAD 等）；模拟器只在 `LD_PRELOAD` 前加核心插桩库（Launcher 用 `libae5i_sim_core.so`，其它服务加 `libae5i_sim_ota_hook.so`）和平台 `ipcshim.so`。
+5. 属性服务（原厂 init 职责，见 `prop_service.c`）：
+   - `/dev/__properties__`：按固件 `libcutils.so` 的 Android 8+ trie 布局现建（`bytes_used/serial/"PROP"/0xfc6ed0ab` + 20 字节 trie 节点 + `serial+value[128]+name@0x84` 的 prop_info；BST 按“先段长再内容”排序）。固件进程的 `property_get/property_set`（来自 spsdk `libcutils.so`）直接读写它，**不再使用 LD_PRELOAD 的 fakeprop**。
+   - `/dev/socket/property_service`：接收 `prop_msg{cmd=1,name[64],value[128]}`（196 字节）→ 校验命名/值 → `ro.*` 只写一次、`persist.*` 原子落盘到 `userdata/property/persist.properties`、`ctl.start/stop/restart` 转服务控制 → 写属性区并触发匹配的 `on property:` 动作（队列+最外层 drain，避免递归）。
+   - 服务启动/退出时发布真实 `init.svc.<name>`（running/stopped），固件库（libappframework/libexesvc `SDK_LATE_START` 等）据此判断就绪；不再伪造一律 running。
+   - 服务崩溃按原厂式 crash-loop 保护重启：退避 1/2/4/8s，4 分钟内 4 次后标记 disabled；`oneshot` 不重启；`stop` 停掉的不自动重启。
+6. 首帧、`spawn_simctl()`（ttyAMA2 串口控制/遥测）与调试 shell（ttyAMA1）。主循环 poll 属性 socket，`setprop` 立即唤醒处理。
+
+**平台差异（集中列在启动日志 `platform-adapt` 一行）**：QEMU vexpress 内核非车机 mach-gemini 内核、Qt 用 linuxfb 代替固件 `QT_QPA_PLATFORM=directfb`、`DFBARGS` 追加 `no-vt`、virtio-net 代替网卡、`/sbin/sys_setup.sh` `/sbin/launcherAdj.sh` 与 `console/watchdog_pet/readbtchip` 服务不执行（每条都会打 `rc skip:` 日志）、`insmod/mount/ifup` 等内核/硬件命令只记录不执行、`write` 仅允许 `/proc/sys` `/sys` `/tmp`。硬件外设（CFCP/开关/霍尔/控制器/电池/传感器）仍由 guest 插件模拟；其中 cfcp 插件是“已建模”的原厂驱动行为（二次 open 毒 fd + ioctl 0x4545 → 模拟 oops），不是真实 `rcar-taurus-cfcp.ko`。
 
 ## 5. 固件合成与校验
 
 - `FirmwareOverlayBuilder.inspect` 校验：文件头 `GEMINI`、偏移 `0x400` 处 `Gemini_ISP_image`、`0x06` 处声明长度 == 实际大小、`0xc80..0x1600` 分区表每项 `payloadOffset+length` 不越界。
 - 校验通过后才解包 `rootfs.`、`spsdk.`、`spapp.`；`unsquashfs` 产物按 `rootfs → spsdk → spapp` 覆盖顺序合成 newc CPIO，并叠加：
   - 模拟器运行时：`init`、`libae5i_sim_core.so`、全部插件 `.so`、`triggers/*.json`（`build/guest/rootfs`）
-  - 平台文件：`platform/`（busybox、fakeprop、ipcshim、`etc/__properties__.bin`、`etc/ae5i-sim/*.conf`）
+  - 平台文件：`platform/`（busybox、ipcshim、`etc/ae5i-sim/*.conf`；属性区/fakeprop 已下线）
 - 不内置任何应用层；加载哪个 BIN 就运行哪个 BIN 自己的 Launcher/UI/库。
 
 ## 6. Host 代码结构

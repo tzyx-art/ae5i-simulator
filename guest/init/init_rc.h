@@ -3,17 +3,25 @@
 
 #include <sys/types.h>
 
+/*
+ * 固件 /init.rc（Android init 风格 rc 语法）解析器与配置模型。
+ * 支持：import / service（setenv class disabled oneshot console user group socket…）/ on（trigger 与 property 触发器）；
+ *      动作命令原文保存，由 qinit 执行（start/class_start/stop/restart/class_stop/setprop/trigger/export/
+ *      mkdir/exec/write/chmod/chown/symlink/copy/msleep 等）。
+ * 未支持/溢出项会记录在 cfg 的告警字段中，由 qinit 启动时统一打日志，不静默丢弃。
+ */
+
 #define RC_MAX_SERVICES   64
 #define RC_MAX_ACTIONS    64
-#define RC_MAX_CMDS       64
-#define RC_MAX_ARGS       16
-#define RC_MAX_ENVS       32
-#define RC_MAX_PROPS      128
+#define RC_MAX_CMDS       96
+#define RC_MAX_ARGS       8
+#define RC_MAX_ENVS       12
+#define RC_MAX_PROPS      256
 #define RC_MAX_IMPORTS    16
 
 typedef struct {
-    char key[128];
-    char val[512];
+    char key[96];
+    char val[384];
 } rc_kv_t;
 
 typedef struct {
@@ -26,8 +34,18 @@ typedef struct {
     int disabled;
     int oneshot;
     int console;
+    int critical;
+    char user[32];            /* service user（模拟器统一 root，仅记录/告警） */
+    char group[32];           /* service group */
     int started;
-    int crash_count;
+    int crash_count;          /* 近窗口内崩溃次数（供 crash-loop 保护） */
+    int unsupported_opts;     /* 未实现的 service 选项个数（user/group/socket 之外的写时） */
+    char first_unsupported[32];
+    double first_crash_at;    /* 当前崩溃统计窗口起点 */
+    double last_start_at;     /* 最近一次拉起时间 */
+    double last_exit_at;
+    int last_exit_signal;
+    int last_exit_code;
     pid_t pid;
     double restart_at;
     char logpath[128];
@@ -47,7 +65,7 @@ typedef struct {
 typedef struct {
     rc_action_kind_t kind;
     char name[128];
-    char prop_val[128];
+    char prop_val[128];   /* 精确值，或 "*" 通配 */
     rc_cmd_t cmds[RC_MAX_CMDS];
     int ncmds;
     int fired;
@@ -66,6 +84,11 @@ typedef struct {
     int nimports;
     char hostname[64];
     int loaded;
+    /* 解析告警（qinit 启动时汇总打印） */
+    int overflow;                    /* 超出容量而丢弃的条目数 */
+    char first_overflow[160];
+    int missing_imports;
+    char first_missing_import[128];
 } rc_config_t;
 
 void rc_init_config(rc_config_t *cfg);
@@ -76,5 +99,8 @@ const char *rc_get_prop(const rc_config_t *cfg, const char *key);
 int rc_set_prop_val(rc_config_t *cfg, const char *key, const char *val);
 const char *rc_get_export(const rc_config_t *cfg, const char *key);
 void rc_set_export(rc_config_t *cfg, const char *key, const char *val);
+
+/* 判断 on property: 动作是否匹配本次属性变化（精确或 "*" 通配）。 */
+int rc_action_matches_property(const rc_action_t *a, const char *name, const char *value);
 
 #endif

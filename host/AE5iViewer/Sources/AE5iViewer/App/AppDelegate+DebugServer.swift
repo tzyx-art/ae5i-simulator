@@ -91,6 +91,8 @@ extension AppDelegate {
             s["overlayBuilding"] = overlayBuilding
             s["fullSimMode"] = true
             s["otaFlashing"] = otaFlashing
+            s["launcherExits"] = launcherExitCount
+            s["launcherCrashLoop"] = launcherCrashLoop
             s["lanIP"] = FullSimFlashStore.localLANIPv4()
             if let fs = fullSimStore?.state { s["flashState"] = fs.asDictionary }
             s["selectedTab"] = tabControl?.selectedIndex ?? -1

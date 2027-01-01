@@ -15,6 +15,13 @@ void rc_init_config(rc_config_t *cfg) {
     }
 }
 
+static void note_overflow(rc_config_t *cfg, const char *what, const char *detail) {
+    cfg->overflow++;
+    if (cfg->first_overflow[0] == '\0') {
+        snprintf(cfg->first_overflow, sizeof cfg->first_overflow, "%s %s", what, detail ? detail : "");
+    }
+}
+
 static int tokenize_line(const char *line, char out[][256], int max_toks) {
     int n = 0;
     const char *p = line;
@@ -100,7 +107,10 @@ int rc_set_prop_val(rc_config_t *cfg, const char *key, const char *val) {
             return 1;
         }
     }
-    if (cfg->nprops >= RC_MAX_PROPS) return -1;
+    if (cfg->nprops >= RC_MAX_PROPS) {
+        note_overflow(cfg, "prop", key);
+        return -1;
+    }
     snprintf(cfg->props[cfg->nprops].key, sizeof(cfg->props[0].key), "%s", key);
     snprintf(cfg->props[cfg->nprops].val, sizeof(cfg->props[0].val), "%s", val);
     cfg->nprops++;
@@ -122,7 +132,10 @@ void rc_set_export(rc_config_t *cfg, const char *key, const char *val) {
             return;
         }
     }
-    if (cfg->nexports >= (int)(sizeof(cfg->exports) / sizeof(cfg->exports[0]))) return;
+    if (cfg->nexports >= (int)(sizeof(cfg->exports) / sizeof(cfg->exports[0]))) {
+        note_overflow(cfg, "export", key);
+        return;
+    }
     snprintf(cfg->exports[cfg->nexports].key, sizeof(cfg->exports[0].key), "%s", key);
     snprintf(cfg->exports[cfg->nexports].val, sizeof(cfg->exports[0].val), "%s", val);
     cfg->nexports++;
@@ -137,7 +150,10 @@ static rc_action_t *get_or_create_action(rc_config_t *cfg, rc_action_kind_t kind
             return a;
         }
     }
-    if (cfg->nactions >= RC_MAX_ACTIONS) return NULL;
+    if (cfg->nactions >= RC_MAX_ACTIONS) {
+        note_overflow(cfg, "action", name);
+        return NULL;
+    }
     rc_action_t *a = &cfg->actions[cfg->nactions++];
     memset(a, 0, sizeof(*a));
     a->kind = kind;
@@ -158,6 +174,14 @@ static void record_service_env(rc_service_t *svc, const char *key, const char *v
     snprintf(svc->envs[svc->nenvs].key, sizeof(svc->envs[0].key), "%s", key);
     snprintf(svc->envs[svc->nenvs].val, sizeof(svc->envs[0].val), "%s", val);
     svc->nenvs++;
+}
+
+static void mark_unsupported(rc_service_t *svc, const char *opt) {
+    if (!svc) return;
+    svc->unsupported_opts++;
+    if (svc->first_unsupported[0] == '\0') {
+        snprintf(svc->first_unsupported, sizeof svc->first_unsupported, "%s", opt);
+    }
 }
 
 int rc_parse_text(rc_config_t *cfg, const char *text, const char *source_name, int depth) {
@@ -192,6 +216,8 @@ int rc_parse_text(rc_config_t *cfg, const char *text, const char *source_name, i
         if (strcmp(toks[0], "import") == 0 && nt >= 2) {
             if (cfg->nimports < RC_MAX_IMPORTS) {
                 snprintf(cfg->imports[cfg->nimports++], sizeof(cfg->imports[0]), "%s", toks[1]);
+            } else {
+                note_overflow(cfg, "import", toks[1]);
             }
             if (n_pending < RC_MAX_IMPORTS) {
                 snprintf(pending_imports[n_pending++], sizeof(pending_imports[0]), "%s", toks[1]);
@@ -209,6 +235,9 @@ int rc_parse_text(rc_config_t *cfg, const char *text, const char *source_name, i
                 cur_svc->disabled = 0;
                 cur_svc->oneshot = 0;
                 cur_svc->console = 0;
+                cur_svc->critical = 0;
+                cur_svc->user[0] = '\0';
+                cur_svc->group[0] = '\0';
             } else if (cfg->nservices < RC_MAX_SERVICES) {
                 cur_svc = &cfg->services[cfg->nservices++];
                 memset(cur_svc, 0, sizeof(*cur_svc));
@@ -216,9 +245,12 @@ int rc_parse_text(rc_config_t *cfg, const char *text, const char *source_name, i
                 snprintf(cur_svc->name, sizeof(cur_svc->name), "%s", toks[1]);
                 snprintf(cur_svc->logpath, sizeof(cur_svc->logpath), "/tmp/sp/log/%s.log", toks[1]);
             } else {
+                note_overflow(cfg, "service", toks[1]);
                 cur_svc = NULL;
             }
             if (cur_svc) {
+                /* Android init 对未写 class 的服务默认归入 "default" */
+                snprintf(cur_svc->cls, sizeof(cur_svc->cls), "default");
                 for (int i = 2; i < nt && cur_svc->argc < RC_MAX_ARGS - 1; ++i) {
                     snprintf(cur_svc->argv[cur_svc->argc++], sizeof(cur_svc->argv[0]), "%s", toks[i]);
                 }
@@ -263,8 +295,25 @@ int rc_parse_text(rc_config_t *cfg, const char *text, const char *source_name, i
                 cur_svc->oneshot = 1;
             } else if (strcmp(toks[0], "console") == 0) {
                 cur_svc->console = 1;
+            } else if (strcmp(toks[0], "critical") == 0) {
+                cur_svc->critical = 1;
+            } else if (strcmp(toks[0], "user") == 0 && nt >= 2) {
+                snprintf(cur_svc->user, sizeof(cur_svc->user), "%s", toks[1]);
+                /* 模拟器所有服务本来就以 root 运行：user/group root 与原厂等价，不算未仿真 */
+                if (strcmp(toks[1], "root") != 0) mark_unsupported(cur_svc, "user");
+            } else if (strcmp(toks[0], "group") == 0 && nt >= 2) {
+                snprintf(cur_svc->group, sizeof(cur_svc->group), "%s", toks[1]);
+                if (strcmp(toks[1], "root") != 0) mark_unsupported(cur_svc, "group");
+            } else if (strcmp(toks[0], "socket") == 0 || strcmp(toks[0], "onrestart") == 0 ||
+                       strcmp(toks[0], "seclabel") == 0 || strcmp(toks[0], "capabilities") == 0 ||
+                       strcmp(toks[0], "writepid") == 0 || strcmp(toks[0], "priority") == 0 ||
+                       strcmp(toks[0], "oom_score_adjust") == 0 || strcmp(toks[0], "loging") == 0 ||
+                       strcmp(toks[0], "setrlimit") == 0 || strcmp(toks[0], "shutdown") == 0 ||
+                       strcmp(toks[0], "reboot_on_failure") == 0) {
+                mark_unsupported(cur_svc, toks[0]);
+            } else {
+                mark_unsupported(cur_svc, toks[0]);
             }
-            /* user/group/ioprio/socket 等暂忽略 */
         } else if (sec == SEC_ACTION && cur_act) {
             if (cur_act->ncmds < RC_MAX_CMDS) {
                 rc_cmd_t *cmd = &cur_act->cmds[cur_act->ncmds++];
@@ -273,12 +322,21 @@ int rc_parse_text(rc_config_t *cfg, const char *text, const char *source_name, i
                 for (int i = 1; i < nt && cmd->argc < RC_MAX_ARGS; ++i) {
                     snprintf(cmd->args[cmd->argc++], sizeof(cmd->args[0]), "%s", toks[i]);
                 }
+            } else {
+                note_overflow(cfg, "cmd", cur_act->name);
             }
+        } else if (sec == SEC_ACTION && !cur_act) {
+            note_overflow(cfg, "action-cmd(no action)", toks[0]);
         }
     }
 
     for (int i = 0; i < n_pending; ++i) {
-        rc_load_file(cfg, pending_imports[i], depth + 1);
+        if (rc_load_file(cfg, pending_imports[i], depth + 1) != 0) {
+            cfg->missing_imports++;
+            if (cfg->first_missing_import[0] == '\0') {
+                snprintf(cfg->first_missing_import, sizeof cfg->first_missing_import, "%s", pending_imports[i]);
+            }
+        }
     }
     cfg->loaded = 1;
     return 0;
@@ -286,7 +344,7 @@ int rc_parse_text(rc_config_t *cfg, const char *text, const char *source_name, i
 
 int rc_load_file(rc_config_t *cfg, const char *path, int depth) {
     if (!cfg || !path || depth > 4) return -1;
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
     size_t cap = 65536;
     char *buf = malloc(cap);
@@ -308,4 +366,11 @@ int rc_load_file(rc_config_t *cfg, const char *path, int depth) {
     int r = rc_parse_text(cfg, buf, path, depth);
     free(buf);
     return r;
+}
+
+int rc_action_matches_property(const rc_action_t *a, const char *name, const char *value) {
+    if (!a || a->kind != RC_ACT_PROPERTY || !name) return 0;
+    if (strcmp(a->name, name) != 0) return 0;
+    if (strcmp(a->prop_val, "*") == 0) return 1;
+    return value && strcmp(a->prop_val, value) == 0;
 }

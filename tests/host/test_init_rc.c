@@ -1,0 +1,139 @@
+/* 主机单测：init.rc 解析器（service 选项 / 默认 class / property 通配 / 溢出告警 / laterc 语法） */
+#include "init/init_rc.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const char *SAMPLE =
+    "import /definitely/not/exist.rc\n"
+    "service foo /bin/foo --arg\n"
+    "    setenv FOO_ENV 1\n"
+    "    disabled\n"
+    "    oneshot\n"
+    "service bar /bin/bar\n"
+    "    class core\n"
+    "    user root\n"
+    "    socket bar_sock stream 0666\n"
+    "service baz /bin/baz\n"
+    "    critical\n"
+    "    setenv PATH_HELLO \"a;b c\"\n"
+    "service qux /bin/qux\n"
+    "    user system\n"
+    "on early-boot\n"
+    "    start foo\n"
+    "    setprop x.y 1\n"
+    "    exec /bin/echo ${x.y}\n"
+    "on property:test.trigger=1\n"
+    "    start bar\n"
+    "on property:test.any=*\n"
+    "    setprop matched yes\n"
+    "on property:init.svc.bar=running\n"
+    "    setprop bar.up 1\n";
+
+static void test_sample(void) {
+    static rc_config_t cfg;
+    rc_init_config(&cfg);
+    assert(rc_parse_text(&cfg, SAMPLE, "sample", 0) == 0);
+    assert(cfg.nservices == 4);
+    assert(cfg.missing_imports == 1);
+    assert(strcmp(cfg.first_missing_import, "/definitely/not/exist.rc") == 0);
+
+    rc_service_t *foo = rc_find_service(&cfg, "foo");
+    assert(foo && foo->argc == 2 && strcmp(foo->argv[0], "/bin/foo") == 0 && strcmp(foo->argv[1], "--arg") == 0);
+    assert(strcmp(foo->cls, "default") == 0); /* 未写 class → Android 默认 default */
+    assert(foo->disabled == 1 && foo->oneshot == 1);
+    assert(foo->nenvs == 1 && strcmp(foo->envs[0].key, "FOO_ENV") == 0 && strcmp(foo->envs[0].val, "1") == 0);
+
+    rc_service_t *bar = rc_find_service(&cfg, "bar");
+    assert(bar && strcmp(bar->cls, "core") == 0);
+    assert(strcmp(bar->user, "root") == 0);
+    assert(bar->unsupported_opts == 1); /* user root 等价于模拟器默认 root 不告警；socket 记为未仿真 */
+    assert(strcmp(bar->first_unsupported, "socket") == 0);
+
+    rc_service_t *qux = rc_find_service(&cfg, "qux");
+    assert(qux && qux->unsupported_opts == 1 && strcmp(qux->first_unsupported, "user") == 0);
+    assert(strcmp(qux->cls, "default") == 0);
+
+    rc_service_t *baz = rc_find_service(&cfg, "baz");
+    assert(baz && baz->critical == 1 && strcmp(baz->cls, "default") == 0);
+    assert(baz->nenvs == 1 && strcmp(baz->envs[0].val, "a;b c") == 0);
+
+    /* 动作 */
+    assert(cfg.nactions == 4);
+    int found_early = 0, found_trig = 0, found_any = 0, found_svc = 0;
+    for (int i = 0; i < cfg.nactions; ++i) {
+        rc_action_t *a = &cfg.actions[i];
+        if (a->kind == RC_ACT_TRIGGER && strcmp(a->name, "early-boot") == 0) {
+            found_early = 1;
+            assert(a->ncmds == 3);
+            assert(strcmp(a->cmds[0].verb, "start") == 0 && strcmp(a->cmds[0].args[0], "foo") == 0);
+            assert(strcmp(a->cmds[1].verb, "setprop") == 0 && strcmp(a->cmds[1].args[1], "1") == 0);
+            assert(strcmp(a->cmds[2].verb, "exec") == 0 && strcmp(a->cmds[2].args[1], "${x.y}") == 0);
+        }
+        if (a->kind == RC_ACT_PROPERTY && strcmp(a->name, "test.trigger") == 0) {
+            found_trig = 1;
+            assert(rc_action_matches_property(a, "test.trigger", "1") == 1);
+            assert(rc_action_matches_property(a, "test.trigger", "2") == 0);
+            assert(rc_action_matches_property(a, "other", "1") == 0);
+        }
+        if (a->kind == RC_ACT_PROPERTY && strcmp(a->name, "test.any") == 0) {
+            found_any = 1;
+            assert(strcmp(a->prop_val, "*") == 0);
+            assert(rc_action_matches_property(a, "test.any", "whatever") == 1);
+        }
+        if (a->kind == RC_ACT_PROPERTY && strcmp(a->name, "init.svc.bar") == 0) {
+            found_svc = 1;
+            assert(rc_action_matches_property(a, "init.svc.bar", "running") == 1);
+            assert(rc_action_matches_property(a, "init.svc.bar", "stopped") == 0);
+        }
+    }
+    assert(found_early && found_trig && found_any && found_svc);
+    assert(cfg.overflow == 0);
+}
+
+static void test_overflow(void) {
+    static rc_config_t cfg;
+    rc_init_config(&cfg);
+    /* 超出 RC_MAX_SERVICES / RC_MAX_ACTIONS 时必须记录告警而不是静默丢弃 */
+    char *buf = malloc(200000);
+    assert(buf);
+    size_t off = 0;
+    for (int i = 0; i < RC_MAX_SERVICES + 10; ++i) {
+        off += (size_t)snprintf(buf + off, 200000 - off, "service s%d /bin/true\n", i);
+        off += (size_t)snprintf(buf + off, 200000 - off, "on trig%d\n    start s%d\n", i, i);
+    }
+    assert(rc_parse_text(&cfg, buf, "overflow", 0) == 0);
+    assert(cfg.nservices == RC_MAX_SERVICES);
+    assert(cfg.nactions == RC_MAX_ACTIONS);
+    assert(cfg.overflow > 0);
+    assert(cfg.first_overflow[0] != '\0');
+    free(buf);
+}
+
+static void test_laterc(void) {
+    static rc_config_t cfg;
+    rc_init_config(&cfg);
+    const char *laterc =
+        "on sdk_laterc\n"
+        "    export SP_CONFIG_MODEL_GEMINI_PROJECT_CODE AE5I\n"
+        "    export SP_CONFIG_MODEL_CUSTOMER_VERSION SW.1.01.15\n";
+    /* sdkinfo.rc 是标准 rc 语法：on sdk_laterc 下的 export 命令应由同一解析器接收 */
+    assert(rc_parse_text(&cfg, laterc, "sdkinfo.rc", 0) == 0);
+    assert(cfg.nactions == 1 && cfg.actions[0].kind == RC_ACT_TRIGGER);
+    assert(strcmp(cfg.actions[0].name, "sdk_laterc") == 0);
+    assert(cfg.actions[0].ncmds == 2);
+    assert(strcmp(cfg.actions[0].cmds[0].verb, "export") == 0);
+    assert(strcmp(cfg.actions[0].cmds[0].args[0], "SP_CONFIG_MODEL_GEMINI_PROJECT_CODE") == 0);
+    assert(strcmp(cfg.actions[0].cmds[0].args[1], "AE5I") == 0);
+    assert(rc_load_file(&cfg, "/definitely/not/exist.rc", 0) == -1);
+}
+
+int main(void) {
+    test_sample();
+    test_overflow();
+    test_laterc();
+    printf("test_init_rc: OK\n");
+    return 0;
+}

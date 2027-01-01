@@ -39,7 +39,7 @@ ICON="$ROOT/assets/icon/AppIcon.icns"
 
 [ -f "$VM_DIR/zImage" ] && [ -f "$VM_DIR/vexpress-v2p-ca9.dtb" ] || { echo "缺少 VM_DIR 内核/DTB: $VM_DIR" >&2; exit 1; }
 [ -x "$UNSQUASHFS" ] || { echo "缺少 unsquashfs: $UNSQUASHFS" >&2; exit 1; }
-[ -f "$PLATFORM_SRC/etc/__properties__.bin" ] && [ -f "$PLATFORM_SRC/lib/fakeprop.so" ] && [ -f "$PLATFORM_SRC/lib/ipcshim.so" ] || {
+[ -f "$PLATFORM_SRC/lib/ipcshim.so" ] || {
   echo "缺少平台运行时文件: $PLATFORM_SRC" >&2; exit 1;
 }
 [ -f "$ICON" ] || { echo "缺少图标: $ICON" >&2; exit 1; }
@@ -51,13 +51,13 @@ echo "[2/6] 编译 Swift Host（SwiftPM release）"
 swift build --disable-sandbox --package-path "$ROOT/host/AE5iViewer" -c release >/dev/null
 HOST_BIN="$ROOT/host/AE5iViewer/.build/release/AE5iViewer"
 
-echo "[3/6] 准备平台运行文件（fakeprop / ipcshim / 默认插件配置 / __properties__；无 SSH）"
+echo "[3/6] 准备平台运行文件（ipcshim / 默认插件配置；属性区由 guest init 运行时生成，无 SSH）"
 PLATFORM_STAGE="$BUILD/platform_stage"
 rm -rf "$PLATFORM_STAGE"
 mkdir -p "$PLATFORM_STAGE"
 cp -a "$PLATFORM_SRC/." "$PLATFORM_STAGE/"
-# 防御：旧工作区里若残留 dropbear / authorized_keys 也不打进包
-rm -f "$PLATFORM_STAGE/bin/dropbear"
+# 防御：旧工作区里若残留 dropbear / authorized_keys / 已下线的 fakeprop、静态属性区也不打进包
+rm -f "$PLATFORM_STAGE/bin/dropbear" "$PLATFORM_STAGE/lib/fakeprop.so" "$PLATFORM_STAGE/etc/__properties__.bin"
 rm -rf "$PLATFORM_STAGE/root"
 
 echo "[4/6] 组装 APP bundle（空壳模拟器，默认支持完全仿真，无内置固件，无注入 SSH）"

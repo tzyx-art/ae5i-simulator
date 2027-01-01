@@ -191,7 +191,17 @@ extension AppDelegate {
                 if wasAtBottom { tv.scrollToEndOfDocument(nil) }
                 lastConsoleText = consoleText
             }
-            let dead = log.contains("Launcher exited")
+            let exits = log.components(separatedBy: "Launcher exited").count - 1
+            if exits != launcherExitCount {
+                launcherExitCount = exits
+                vlog("launcher exit count=\(exits)")
+            }
+            let loopDisabled = log.contains("disabled (crash loop)")
+            if loopDisabled != launcherCrashLoop {
+                launcherCrashLoop = loopDisabled
+                if loopDisabled { vlog("launcher crash loop disabled by init (4 crashes/4min)") }
+            }
+            let dead = exits > 0
             if dead != launcherDead {
                 launcherDead = dead
                 deadBanner.isHidden = !dead || tabControl.selectedIndex != 0

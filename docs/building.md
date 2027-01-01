@@ -9,7 +9,8 @@
 - 编译 guest：Docker 容器 `zlink-build`（`arm-linux-gnueabihf-gcc-12` + 目标 sysroot `/work/work/ae5i_libs/rootfs`），或本机交叉工具链并设置 `SYSROOT`
 - **不再需要 SSH 私钥 / dropbear / authorized_keys**
 
-仓库不内置任何固件 BIN、内核或 initramfs；`platform/` 是模拟器平台运行支撑文件（busybox、fakeprop/ipcshim、`etc/__properties__.bin`、`etc/ae5i-sim/*.conf`），使用前请确认你对这些运行时文件拥有合法使用权。
+仓库不内置任何固件 BIN、内核或 initramfs；`platform/` 是模拟器平台运行支撑文件（busybox、ipcshim、`etc/ae5i-sim/*.conf`），使用前请确认你对这些运行时文件拥有合法使用权。
+属性区 `/dev/__properties__` 与 `/dev/socket/property_service` 由 guest init 运行时按固件 `libcutils.so` 的布局/协议生成，不再需要静态 `__properties__.bin` 或 `fakeprop.so`。
 
 ## 2. 编译 guest 运行时
 
@@ -139,3 +140,13 @@ sleep 45
 - 默认配置：`platform/etc/ae5i-sim/<id>.conf`
 - 触发器按钮：`guest/plugins/<id>/manifest.json`
 - 构建列表：`guest/Makefile` 的 `PLUGINS`
+
+## 主机侧单测
+
+不依赖 QEMU/固件，可直接在 macOS/Linux 主机运行：
+
+```bash
+tests/host/run.sh
+```
+
+覆盖：属性区 trie 与固件 libcutils 查找算法一致性（含跨进程 mmap 可见性、参考实现交叉验证）、属性服务语义（ro 只写一次 / persist 落盘恢复 / ctl.start|stop / 命名校验 / 容量溢出）、init.rc 解析器（service 选项、默认 class、property 通配、`${prop}`、laterc 语法、溢出告警）。

@@ -31,11 +31,12 @@ struct SimPaths {
         if fm.fileExists(atPath: res.appendingPathComponent("init").path) { return res }
         return repoRoot.appendingPathComponent("build/guest/rootfs")
     }
-    /// 模拟器平台文件（fakeprop / ipcshim / etc/ae5i-sim 插件默认配置），不包含固件应用层，也不含模拟器注入 SSH。
+    /// 模拟器平台文件（ipcshim / etc/ae5i-sim 插件默认配置），不包含固件应用层，也不含模拟器注入 SSH。
+    /// 属性区已改为 guest init 运行时按固件 libcutils trie 布局现建，不再打包静态 __properties__.bin / fakeprop。
     static var platformDir: URL {
         if let v = envPath("AE5I_SIM_PLATFORM_DIR") { return URL(fileURLWithPath: v) }
         let res = resourceDir.appendingPathComponent("platform")
-        if fm.fileExists(atPath: res.appendingPathComponent("etc/__properties__.bin").path) { return res }
+        if fm.fileExists(atPath: res.appendingPathComponent("lib/ipcshim.so").path) { return res }
         return repoRoot.appendingPathComponent("platform")
     }
     /// 插件触发器按钮清单（由 guest/plugins/*/manifest.json 构建时复制到 triggers/）。

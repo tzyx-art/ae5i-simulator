@@ -60,6 +60,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var lastLogCheck = Date.distantPast
     var lastConsoleCheck = Date.distantPast
     var launcherDead = false
+    var launcherExitCount = 0
+    var launcherCrashLoop = false
     var qemuReady = false
     var selectedBIN: URL?
     var overlayInitrd: URL?

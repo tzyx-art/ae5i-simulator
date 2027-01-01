@@ -252,7 +252,7 @@ final class FirmwareOverlayBuilder {
 
     /// 从用户 BIN 的 rootfs./spsdk./spapp. 三个分区合成完整模拟器 initramfs。
     /// - runtimeDir: 含 init + usr/local/lib/libae5i_sim_core.so + plugins 的目录
-    /// - platformDir: 含 lib/fakeprop.so、lib/ipcshim.so、etc/ae5i-sim/*.conf 的目录（不含模拟器注入 SSH）
+    /// - platformDir: 含 lib/ipcshim.so、etc/ae5i-sim/*.conf 的目录（不含模拟器注入 SSH）
     static func buildOverlay(bin: URL, runtimeDir: URL, platformDir: URL, toolsDir: URL, workDir: URL,
                              progress: @escaping (String) -> Void) throws -> URL {
         let info = try inspect(bin)
@@ -265,7 +265,7 @@ final class FirmwareOverlayBuilder {
               fm.fileExists(atPath: runtimePlugins.path) else {
             throw FirmwareOverlayError.badRuntime(runtimeDir.path)
         }
-        guard fm.fileExists(atPath: platformDir.appendingPathComponent("etc/__properties__.bin").path) else {
+        guard fm.fileExists(atPath: platformDir.appendingPathComponent("lib/ipcshim.so").path) else {
             throw FirmwareOverlayError.badRuntime(platformDir.path)
         }
 
@@ -313,7 +313,7 @@ final class FirmwareOverlayBuilder {
             ensureParents(d, in: &manifest)
             if manifest[d] == nil { manifest[d] = Entry(path: d, kind: .dir(mode: 0o755)) }
         }
-        // 5. 模拟器平台文件（fakeprop / ipcshim / etc/ae5i-sim 插件默认配置）
+        // 5. 模拟器平台文件（ipcshim / etc/ae5i-sim 插件默认配置；属性区由 guest init 运行时生成）
         addTree(platformDir, guestPrefix: "", manifest: &manifest)
         // 6. 模拟器插件运行时（核心库与插件覆盖进 spsdk 的 usr/local/lib）
         addExistingPath(runtimeInit, guestPath: "init", manifest: &manifest)

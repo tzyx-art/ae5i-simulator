@@ -56,8 +56,7 @@ ae5i-simulator/
 ├── host/AE5iViewer/               # macOS SwiftPM 应用
 │   └── Sources/AE5iViewer/{Core,UI,Firmware,App}
 ├── host/tools/qemu_launcher.c     # dlopen QEMU framework 的小启动器
-├── platform/                      # 平台运行支撑文件（busybox/fakeprop/ipcshim/
-│                                  # etc/__properties__.bin / etc/ae5i-sim/*.conf）
+├── platform/                      # 平台运行支撑文件（busybox/ipcshim/etc/ae5i-sim/*.conf）
 ├── assets/icon/                   # 2D 冰蓝车 APP/DMG 图标
 ├── scripts/                       # 编译 guest、打包 DMG
 ├── docs/                          # 架构、插件 API、构建文档
