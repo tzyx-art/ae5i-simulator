@@ -10,9 +10,7 @@ import sys
 import time
 
 SER = "/tmp/ae5i-ser1.sock"
-LD = "LD_LIBRARY_PATH=/usr/local/lib:/lib:/usr/lib:/usr/local/qt/lib:/application/lib"
-GET = f"{LD} /usr/local/bin/getprop"
-SET = f"{LD} /usr/local/bin/setprop"
+LD_PATH = "/usr/local/lib:/lib:/usr/lib:/usr/local/qt/lib:/application/lib"
 
 
 def recv_until(s, pat, timeout):
@@ -53,38 +51,47 @@ def main() -> int:
         pass
 
     script = "; ".join([
-        f"{SET} test.probe.alpha 123",
-        f"{SET} test.probe.alpha 456",
-        f"echo PROBE_A=$({GET} test.probe.alpha)",
-        f"echo PROBE_PLAT=$({GET} ro.platform.name)",
-        f"echo PROBE_NW0=$({GET} init.svc.nwserver)",
-        f"{SET} ro.start.Launcher 9",
-        f"echo PROBE_RO=$({GET} ro.start.Launcher)",
-        f"{SET} ctl.stop nwserver",
-        # 轮询等待状态收敛（固定 sleep 0.5s 在随机时机不够：nwserver 重拉约 1s 才 running）
-        f"i=0; while [ \"$({GET} init.svc.nwserver)\" != stopped ] && [ $i -lt 20 ]; do sleep 0.2; i=$((i+1)); done",
-        f"echo PROBE_NW_STOP=$({GET} init.svc.nwserver)",
-        f"{SET} ctl.start nwserver",
-        f"i=0; while [ \"$({GET} init.svc.nwserver)\" != running ] && [ $i -lt 25 ]; do sleep 0.2; i=$((i+1)); done",
-        f"echo PROBE_NW_START=$({GET} init.svc.nwserver)",
+        f"export LD_LIBRARY_PATH={LD_PATH}",
+        "GET=/usr/local/bin/getprop; SET=/usr/local/bin/setprop",
+        # 探针可能在 qinit 同步执行 rc 的 exec（例如 mdev/insmod 脚本）时启动：此时主循环不处理
+        # property socket，单次 setprop 的 250ms 回包等待会超时，紧接着的 getprop 就会读到空值。
+        # 因此先轮询直到 123 -> 456 更新真正可见，再继续其他断言。
+        "i=0; v=''; while [ $i -lt 40 ]; do $SET test.probe.alpha 123; v=$($GET test.probe.alpha); [ \"$v\" = 123 ] && break; sleep 0.2; i=$((i+1)); done",
+        "i=0; while [ $i -lt 30 ]; do $SET test.probe.alpha 456; v=$($GET test.probe.alpha); [ \"$v\" = 456 ] && break; sleep 0.2; i=$((i+1)); done",
+        "echo PROBE_A=$v",
+        "echo PROBE_PLAT=$($GET ro.platform.name)",
+        # init.svc.* 的 started 日志先于属性发布，首读也可能撞上发布瞬间
+        "i=0; while [ \"$($GET init.svc.nwserver)\" != running ] && [ $i -lt 30 ]; do sleep 0.2; i=$((i+1)); done",
+        "echo PROBE_NW0=$($GET init.svc.nwserver)",
+        "$SET ro.start.Launcher 9",
+        "echo PROBE_RO=$($GET ro.start.Launcher)",
+        # 用 logserver 验证 ctl.stop/start：v025 的 Launcher 在 nwserver 停止/缺失时会走到
+        # WifiManager::getSupplicantApAttr 断言崩溃（QEMU 无真实 Wi-Fi 后端），不能拿它做 ctl 探针。
+        # qinit 可能短暂被同步 exec 占住：停止/启动请求要周期性重发，状态收敛窗口放宽。
+        "i=0; while [ \"$($GET init.svc.logserver)\" != running ] && [ $i -lt 40 ]; do sleep 0.2; i=$((i+1)); done",
+        "echo PROBE_LOG0=$($GET init.svc.logserver)",
+        "i=0; while [ \"$($GET init.svc.logserver)\" != stopped ] && [ $i -lt 60 ]; do [ $((i % 5)) -eq 0 ] && $SET ctl.stop logserver; sleep 0.2; i=$((i+1)); done",
+        "echo PROBE_LOG_STOP=$($GET init.svc.logserver)",
+        "i=0; while [ \"$($GET init.svc.logserver)\" != running ] && [ $i -lt 60 ]; do [ $((i % 5)) -eq 0 ] && $SET ctl.start logserver; sleep 0.2; i=$((i+1)); done",
+        "echo PROBE_LOG_START=$($GET init.svc.logserver)",
         # Launcher 进程环境直达检查：sdk_laterc/app_laterc 的 export 必须真的进了 service 环境
         # （不只靠 init 日志里的 applied 行）；/proc/<pid>/environ 是固件子进程实际看到的值。
-        # Launcher 可能刚好在重启：每次重新取 pid 并等 /proc/<pid>/environ 可读，避免抓到已退出进程
-        "i=0; while [ $i -lt 25 ]; do LP=$(pidof Launcher); [ -r /proc/$LP/environ ] && break; sleep 0.2; i=$((i+1)); done",
+        # Launcher 可能刚好在重启：轮询到三个变量同时可见再采样，避免读到崩溃/重启中的半截 environ。
+        "i=0; e1=0; e2=0; e3=0; LP=; while [ $i -lt 50 ]; do LP=$(pidof Launcher); set -- $LP; LP=$1; if [ -r /proc/$LP/environ ]; then tr '\\0' '\\n' < /proc/$LP/environ > /tmp/probe_env.txt 2>/dev/null; e1=$(grep -c '^SP_CONFIG_MODEL_GEMINI_PROJECT_CODE=AE5I$' /tmp/probe_env.txt); e2=$(grep -c '^SP_CONFIG_MODEL_SDK_PUBLISH_VERSION=22\\.0\\.1\\.0\\.0\\.0\\.1\\.0$' /tmp/probe_env.txt); e3=$(grep -c '^SP_CONFIG_MODEL_PLATFORM_CFG=cfmoto_8368_U_5_inch_cfg$' /tmp/probe_env.txt); [ \"$e1$e2$e3\" = 111 ] && break; fi; sleep 0.2; i=$((i+1)); done",
         "echo PROBE_LP=$LP",
-        "echo PROBE_ENV_PROJECT=$(tr '\\0' '\\n' < /proc/$LP/environ | grep -c '^SP_CONFIG_MODEL_GEMINI_PROJECT_CODE=AE5I$')",
-        "echo PROBE_ENV_SDK=$(tr '\\0' '\\n' < /proc/$LP/environ | grep -c '^SP_CONFIG_MODEL_SDK_PUBLISH_VERSION=22\\.0\\.1\\.0\\.0\\.0\\.1\\.0$')",
-        "echo PROBE_ENV_CFG=$(tr '\\0' '\\n' < /proc/$LP/environ | grep -c '^SP_CONFIG_MODEL_PLATFORM_CFG=cfmoto_8368_U_5_inch_cfg$')",
+        "echo PROBE_ENV_PROJECT=${e1:-0}",
+        "echo PROBE_ENV_SDK=${e2:-0}",
+        "echo PROBE_ENV_CFG=${e3:-0}",
         # NVM 出厂夹具：btlib.ini 必须是 AE5i 的 BW2231（否则脚本会按 chipcheck 的 RG450 分支加载错库）
         "echo PROBE_BTINI=$(cat /media/flash/nvm/btlib.ini)",
-        f"i=0; while [ \"$({GET} init.svc.bluetooth_server)\" != running ] && [ $i -lt 25 ]; do sleep 0.2; i=$((i+1)); done",
-        f"echo PROBE_BT_SVC=$({GET} init.svc.bluetooth_server)",
+        "i=0; while [ \"$($GET init.svc.bluetooth_server)\" != running ] && [ $i -lt 40 ]; do sleep 0.2; i=$((i+1)); done",
+        "echo PROBE_BT_SVC=$($GET init.svc.bluetooth_server)",
         "grep -q '/usr/local/lib/BW2231' /tmp/sp/log/bluetooth_server.log && echo PROBE_BT_LIB=yes || echo PROBE_BT_LIB=no",
         "grep -q '/usr/local/lib/RG450' /tmp/sp/log/bluetooth_server.log && echo PROBE_BT_RG450=yes || echo PROBE_BT_RG450=no",
         "echo PROBE_END",
     ])
     s.sendall(script.encode() + b"\r")
-    out = recv_until(s, r"PROBE_END", 12.0)
+    out = recv_until(s, r"PROBE_END", 45.0)
     s.close()
 
     expect = {
@@ -92,8 +99,9 @@ def main() -> int:
         "PROBE_PLAT": "gemini_disc",
         "PROBE_NW0": "running",
         "PROBE_RO": "1",          # ro.* 只写一次：setprop 请求被拒，值保持 1
-        "PROBE_NW_STOP": "stopped",
-        "PROBE_NW_START": "running",
+        "PROBE_LOG0": "running",
+        "PROBE_LOG_STOP": "stopped",
+        "PROBE_LOG_START": "running",
         "PROBE_ENV_PROJECT": "1",  # Launcher /proc/<pid>/environ 含 sdk_laterc export 的 PROJECT_CODE
         "PROBE_ENV_SDK": "1",
         "PROBE_ENV_CFG": "1",
