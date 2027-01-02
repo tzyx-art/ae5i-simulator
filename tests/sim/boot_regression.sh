@@ -23,6 +23,13 @@ FW_V028="${FW_V028:-$ZLINK/artifacts/firmware/zlink_ui_v0.28.BIN}"
 FW_POISON="${FW_POISON:-$ZLINK/artifacts/firmware/zlink_ui_enabled_test.BIN}"
 CONSOLE=/tmp/ae5i-console.log
 OUT="${OUT_DIR:-/tmp/ae5i-regression}"
+# 测试隔离：回归用例会在自定义固件启动 15s 内杀进程，而固件的 Boot-loop Safe Mode
+# 会计数写在 /media/flash/userdata/zlink/.boot_strikes（模拟器 FullSim 持久化目录）。
+# 之前直接用用户真实 userdata，几轮回归就会把计数攒到 3，下次用户开机弹红色 SAFE MODE。
+# 统一改用回归专用 FullSim 目录，不碰 ~/Library/Application Support/AE5iSimulator/FullSim。
+REGRESSION_FULLSIM="${AE5I_REGRESSION_FULLSIM:-$OUT/fullsim}"
+rm -rf "$REGRESSION_FULLSIM"
+mkdir -p "$REGRESSION_FULLSIM"
 
 [ -x "$APP" ] || { echo "SKIP: app not found: $APP"; exit 2; }
 [ -x "$RUNTIME/init" ] || { echo "SKIP: runtime not built: $RUNTIME (run scripts/build_guest.sh)"; exit 2; }
@@ -49,6 +56,7 @@ run_case() {
   cleanup_procs
   rm -f "$CONSOLE" /tmp/ae5i-host.log /tmp/ae5i-qemu.log
   echo "== case $name: $(basename "$bin")"
+  AE5I_FULL_SIM_DIR="$REGRESSION_FULLSIM" \
   AE5I_SIM_RUNTIME_DIR="$RUNTIME" AE5I_FIRMWARE_BIN="$bin" AE5I_AUTOSTART=1 \
     "$APP" > "$OUT/$name.host.log" 2>&1 &
   local app_pid=$!
@@ -189,6 +197,7 @@ RC
   cleanup_procs
   rm -f "$CONSOLE" /tmp/ae5i-host.log /tmp/ae5i-qemu.log
   echo "== case trigger-order (synthetic init.rc)"
+  AE5I_FULL_SIM_DIR="$REGRESSION_FULLSIM" \
   AE5I_SIM_PLATFORM_DIR="$SYN" AE5I_SIM_RUNTIME_DIR="$RUNTIME" AE5I_FIRMWARE_BIN="$FW_STOCK" AE5I_AUTOSTART=1 \
     "$APP" > "$OUT/trigger-order.host.log" 2>&1 &
   app_pid=$!

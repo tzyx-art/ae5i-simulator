@@ -90,8 +90,14 @@ for f in "${FRAMEWORKS[@]}"; do
 done
 # 仅内核 + DTB；不打包 initramfs / bootanim_preview / 任何固件应用层
 cp "$VM_DIR/zImage" "$VM_DIR/vexpress-v2p-ca9.dtb" "$APP/Contents/Resources/vm/"
-if [ -d "$UTM_CONTENTS/Resources/qemu" ]; then
-  cp -a "$UTM_CONTENTS/Resources/qemu/." "$APP/Contents/Resources/qemu/"
+# QEMU 的 -L 数据目录只挑 vexpress-a9 + -kernel + virtio 启动真正会用到的文件：
+# 以前整目录拷贝会把 UTM 里给 aarch64/riscv/loongarch/x86/ppc/sparc 用的 EDK2 固件、
+# SLOF/OpenBIOS/Skiboot 等 ~316MB 无关数据也打进来（App 因此虚胖到 430MB）。
+# 本模拟器是 -M vexpress-a9 -kernel zImage + virtio-net/9p，不加载任何外置固件，
+# 只需保留 keymaps（其它文件需要时再按需加回）。
+if [ -d "$UTM_CONTENTS/Resources/qemu/keymaps" ]; then
+  mkdir -p "$APP/Contents/Resources/qemu/keymaps"
+  cp -a "$UTM_CONTENTS/Resources/qemu/keymaps/." "$APP/Contents/Resources/qemu/keymaps/"
 fi
 # 模拟器运行时（guest init/插件/triggers）与平台文件（含插件默认配置）
 cp -a "$RUNTIME/." "$APP/Contents/Resources/sim-runtime/"
