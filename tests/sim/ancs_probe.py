@@ -59,8 +59,9 @@ def main() -> int:
 
     script = "; ".join([
         # 1) zancsd 已 attach 到 mock 假栈并收到 connected_ancs（9/11 由 mock 在 AncsStart 后同步上报）
-        f"i=0; while ! grep -q 'ANCS subscribe started via /usr/local/lib/libbt-ipc-ancs-mock.so' {ZANCSD_LOG} 2>/dev/null && [ $i -lt 40 ]; do sleep 0.25; i=$((i+1)); done",
-        f"grep -q 'ANCS subscribe started via /usr/local/lib/libbt-ipc-ancs-mock.so' {ZANCSD_LOG} && echo ANCS_ATTACH=yes || echo ANCS_ATTACH=no",
+        # v0.26~v0.29 的 zancsd 打 "ANCS subscribe started via ..."；v0.30+ 打 "using bt lib ..."（先选库再等 register 回调）
+        f"i=0; while ! grep -qE 'ANCS subscribe started via /usr/local/lib/libbt-ipc-ancs-mock.so|using bt lib /usr/local/lib/libbt-ipc-ancs-mock.so' {ZANCSD_LOG} 2>/dev/null && [ $i -lt 40 ]; do sleep 0.25; i=$((i+1)); done",
+        f"grep -qE 'ANCS subscribe started via /usr/local/lib/libbt-ipc-ancs-mock.so|using bt lib /usr/local/lib/libbt-ipc-ancs-mock.so' {ZANCSD_LOG} && grep -q 'ancs event=register_ancs' {ZANCSD_LOG} && echo ANCS_ATTACH=yes || echo ANCS_ATTACH=no",
         f"grep -q 'ancs event=connected_ancs addr=AA:BB:CC:DD:EE:FF' {ZANCSD_LOG} && echo ANCS_CONN=yes || echo ANCS_CONN=no",
         # 2) 微信通知：只写事件文件，其余由 mock + zancsd 真实链路完成
         f"printf 'notify\\tcom.tencent.xin\\t张三\\t在吗\\n' >> {EVENTS}",

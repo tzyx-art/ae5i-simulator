@@ -91,7 +91,12 @@ _Static_assert(offsetof(fwd_detail, peer) == 0x34, "detail peer offset");
 _Static_assert(offsetof(fwd_peer, addr) == 0x18, "peer addr offset");
 
 static const char *g_log_path = HOOK_LOG;
-static int g_last_seq = 0;
+static long long g_last_seq = 0;
+/* 事件文件增量读取状态：只读新增字节（不从头重读），半行留在 carry 里等下次补齐。
+ * 以前每次 open+read 只读文件头 2KB，文件超过 ~2KB 后新事件永远读不到（静默失效）。 */
+static long g_ev_off = 0;
+static char g_ev_carry[1024];
+static size_t g_ev_carry_len = 0;
 static int g_thread_started = 0;
 /* 1=已注入过模拟 CONNECT_SUCCESS 事件：此时原厂 p2p server 会紧接着调 p2pConnect 请求连接对端；
  * 模拟器里没有真实 Wi-Fi 服务（networkmanager 的 supplicant 起不来），真实调用会返回失败并让
@@ -219,37 +224,66 @@ static int deliver_p2p_event(int event_id) {
 }
 
 
-/* 读事件文件：每行 "<verb> <seq>"，只处理 seq > last_seq 的新行。 */
+/* 处理一行事件："<verb> <seq>"，只处理 seq > last_seq 的新行。 */
+static void handle_event_line(char *line) {
+    char verb[32];
+    long long seq = 0;
+    if (sscanf(line, "%31s %lld", verb, &seq) != 2 || seq <= 0) return;
+    if (seq <= g_last_seq) return;
+    g_last_seq = seq;
+    if (strcmp(verb, "connect") == 0) {
+        hlog("event connect seq=%lld", seq);
+        /* 刚起服务时 listener 可能还没注册（onWifiP2pEvent 返回 -1）：短暂重试 */
+        int rc = -1;
+        for (int i = 0; i < 20 && rc < 0; ++i) {
+            rc = deliver_p2p_event(8);
+            if (rc < 0) usleep(200 * 1000);
+        }
+        hlog("connect delivered rc=%d", rc);
+    } else if (strcmp(verb, "disconnect") == 0) {
+        hlog("event disconnect seq=%lld", seq);
+        deliver_p2p_event(10);
+    } else {
+        hlog("unknown verb '%s' seq=%lld ignored", verb, seq);
+    }
+}
+
+/* 增量读事件文件：用 g_ev_off 记录已读到位置、g_ev_carry 保存不完整的半行。
+ * 文件被重建/截断（大小 < 偏移）时回到文件头重新开始。 */
 static void poll_events_once(void) {
     int fd = open(EVENTS_FILE, O_RDONLY);
     if (fd < 0) return;
-    char buf[2048];
-    ssize_t n = read(fd, buf, sizeof buf - 1);
+    off_t sz = lseek(fd, 0, SEEK_END);
+    if (sz < 0) { close(fd); return; }
+    if ((long)sz < g_ev_off) { /* 文件被截断/重建：从头读 */
+        g_ev_off = 0;
+        g_ev_carry_len = 0;
+    }
+    if ((long)sz == g_ev_off) { close(fd); return; }
+    if (lseek(fd, (off_t)g_ev_off, SEEK_SET) < 0) { close(fd); return; }
+    char buf[1024];
+    ssize_t n = read(fd, buf, sizeof buf);
     close(fd);
     if (n <= 0) return;
-    buf[n] = 0;
-    char *save = NULL;
-    for (char *line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
-        char verb[32];
-        long seq = 0;
-        if (sscanf(line, "%31s %ld", verb, &seq) != 2 || seq <= 0) continue;
-        if (seq <= g_last_seq) continue;
-        g_last_seq = (int)seq;
-        if (strcmp(verb, "connect") == 0) {
-            hlog("event connect seq=%ld", seq);
-            /* 刚起服务时 listener 可能还没注册（onWifiP2pEvent 返回 -1）：短暂重试 */
-            int rc = -1;
-            for (int i = 0; i < 20 && rc < 0; ++i) {
-                rc = deliver_p2p_event(8);
-                if (rc < 0) usleep(200 * 1000);
-            }
-            hlog("connect delivered rc=%d", rc);
-        } else if (strcmp(verb, "disconnect") == 0) {
-            hlog("event disconnect seq=%ld", seq);
-            deliver_p2p_event(10);
-        } else {
-            hlog("unknown verb '%s' seq=%ld ignored", verb, seq);
+    g_ev_off += (long)n;
+    if (g_ev_carry_len + (size_t)n > sizeof g_ev_carry) g_ev_carry_len = 0; /* 防御：异常超长行 */
+    memcpy(g_ev_carry + g_ev_carry_len, buf, (size_t)n);
+    g_ev_carry_len += (size_t)n;
+    size_t start = 0;
+    for (size_t i = 0; i < g_ev_carry_len; ++i) {
+        if (g_ev_carry[i] == '\n') {
+            char line[1024];
+            size_t len = i - start;
+            if (len >= sizeof line) len = sizeof line - 1;
+            memcpy(line, g_ev_carry + start, len);
+            line[len] = 0;
+            handle_event_line(line);
+            start = i + 1;
         }
+    }
+    if (start > 0) {
+        memmove(g_ev_carry, g_ev_carry + start, g_ev_carry_len - start);
+        g_ev_carry_len -= start;
     }
 }
 

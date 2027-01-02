@@ -32,11 +32,17 @@ static const ae5i_sim_host_t *g_host;
 static int g_connect_count;
 static int g_disconnect_count;
 
-/* 追加一行事件（"<verb> <seq>\n"）到事件文件；seq 用单调毫秒，保证单调递增且 > 0。 */
+/* 追加一行事件（"<verb> <seq>\n"）到事件文件。
+ * seq 用「进程内单调计数器」：初值取 sim_mono_ms()*1000，每次 +1。
+ * 以前直接用毫秒时间戳，同一毫秒内连续 connect+disconnect 会得到相同 seq，被 hook 的
+ * seq<=last_seq 丢掉第二个事件；乘 1000 后同毫秒也能给出不同序号，且跨进程重启仍单调。 */
+static long long g_event_seq = 0;
+
 static int append_event(const char *verb) {
     if (!g_host) return -1;
     char line[64];
-    long long seq = (long long)sim_mono_ms() + 1;
+    if (g_event_seq == 0) g_event_seq = (long long)sim_mono_ms() * 1000;
+    long long seq = ++g_event_seq;
     int n = snprintf(line, sizeof line, "%s %lld\n", verb, seq);
     if (n <= 0) return -1;
     long fd = syscall(SYS_openat, AT_FDCWD, EVENTS_FILE, O_WRONLY | O_CREAT | O_APPEND, 0644);
