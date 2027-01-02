@@ -76,6 +76,15 @@ run_case() {
   if { [ "$name" = "v025" ] || [ "$name" = "v026" ]; } && grep -q "/usr/local/lib/RG450\|VERSION IS RG450" "$log" 2>/dev/null; then
     echo "  FAIL $name: WiFi/BT chip branch fell back to RG450 (expected BW2231 from NVM fixture)"; ok=0; FAIL=1
   fi
+  if [ "$name" = "stock" ] && [ "${SKIP_GUEST_PROBE:-0}" != "1" ] && [ "$ok" = 1 ]; then
+    # 原厂固件 10086 入口链路：KEY_OTA(0x1100232) → app_key_ota → p2ptoolserver →
+    # wifi_p2p 插件触发器（模拟手机 Wi-Fi P2P 连接）→ 原厂 server 进入 listen 10086。
+    if ! python3 "$ROOT/tests/sim/stock_p2p_probe.py"; then
+      echo "  FAIL stock: guest stock p2p probe failed"; ok=0; FAIL=1
+    else
+      echo "  PASS stock guest 10086 probe (KEY_OTA -> p2ptoolserver -> wifi_p2p connect -> listen 10086)"
+    fi
+  fi
   if [ "$name" = "v025" ] && [ "${SKIP_GUEST_PROBE:-0}" != "1" ] && [ "$ok" = 1 ]; then
     if ! python3 "$ROOT/tests/sim/guest_props_probe.py"; then
       echo "  FAIL v025: guest property probe failed"; ok=0; FAIL=1

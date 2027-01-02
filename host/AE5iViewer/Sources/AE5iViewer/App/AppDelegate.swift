@@ -118,6 +118,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var rescueComboReleaseWork: DispatchWorkItem?
     var rescueComboGen = 0
     var rescueComboButton: PadButton?
+    // 原厂固件：下+SET 保持 10s 后，由底层（真机是 MCU）产生 OTA 键 KEY_OTA(0x1100232) → app_key_ota
+    // → 启动 p2ptoolserver。Qt 层注入不到那个翻译，这里在满 10s 时补发一次 KEY_OTA 模拟。
+    var rescueComboOtaSent = false
+    var rescueComboOtaWork: DispatchWorkItem?
+    var rescueComboP2pWork: DispatchWorkItem?
     var leftBrakeOn = false
     var rightBrakeOn = false
 

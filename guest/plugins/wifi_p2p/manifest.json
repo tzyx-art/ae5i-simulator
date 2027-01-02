@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "id": "wifi_p2p",
+  "title": "Wi-Fi P2P 手机",
+  "description": "模拟手机经 Wi-Fi P2P 连接/断开：原厂 cfmoto_P2p_server 要等手机 P2P 连上才会监听 TCP 10086（自定义固件已直接监听，不受影响）。",
+  "triggers": [
+    { "id": "connect", "label": "模拟手机连接", "arg": "" },
+    { "id": "disconnect", "label": "模拟手机断开", "arg": "" }
+  ]
+}

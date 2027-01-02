@@ -25,6 +25,8 @@ SYS_LIBS := $(SYSROOT)/libdl.so.2 $(SYSROOT)/libpthread.so.0 $(SYSROOT)/libgcc_s
 
 CORE_SO := $(OUT)/usr/local/lib/libae5i_sim_core.so
 OTA_HOOK_SO := $(OUT)/usr/local/lib/libae5i_sim_ota_hook.so
+# p2ptoolserver 专用：Wi-Fi P2P 事件注入钩子（只在 cfmoto_P2p_server 进程里生效）
+WIFI_P2P_HOOK_SO := $(OUT)/usr/local/lib/libae5i_sim_wifi_p2p.so
 PLUGIN_DIR := $(OUT)/usr/local/lib/ae5i-sim/plugins
 INIT_BIN := $(OUT)/init
 # CFCP 驱动语义诊断/回归探针（动态链接目标 glibc，测试时 LD_PRELOAD 核心库走 cfcp 插件）
@@ -33,7 +35,7 @@ PROBE_BIN := $(OUT)/usr/local/bin/cfcp_probe
 ANCS_MOCK_SO := $(OUT)/usr/local/lib/libbt-ipc-ancs-mock.so
 
 # 解耦的硬件域插件：每个 .so 独立模拟真实硬件/传感器/协议桥，可单独增删。
-PLUGINS := cfcp switches hall controller battery thermals abs_tcs tpms telemetry iphone_notify keyinject
+PLUGINS := cfcp switches hall controller battery thermals abs_tcs tpms telemetry iphone_notify keyinject wifi_p2p
 PLUGIN_SOS := $(addprefix $(PLUGIN_DIR)/libae5i_sim_,$(addsuffix .so,$(PLUGINS)))
 MANIFESTS := $(wildcard plugins/*/manifest.json)
 
@@ -41,7 +43,7 @@ MANIFESTS := $(wildcard plugins/*/manifest.json)
 
 all: guest
 
-guest: $(INIT_BIN) $(CORE_SO) $(OTA_HOOK_SO) $(PROBE_BIN) $(ANCS_MOCK_SO) $(PLUGIN_SOS) manifests
+guest: $(INIT_BIN) $(CORE_SO) $(OTA_HOOK_SO) $(WIFI_P2P_HOOK_SO) $(PROBE_BIN) $(ANCS_MOCK_SO) $(PLUGIN_SOS) manifests
 
 $(BUILD):
 	mkdir -p $(BUILD)/obj
@@ -66,6 +68,15 @@ $(CORE_SO): $(BUILD)/obj/ae5i_sim_core.o | $(OUT)/usr/local/lib
 
 $(OTA_HOOK_SO): $(BUILD)/obj/ota_hook.o | $(OUT)/usr/local/lib
 	$(LD) -shared -z defs -s -soname libae5i_sim_ota_hook.so -o $@ \
+	  $(CRTBEGIN) $< $(CRTEND) $(SYS_LIBS)
+
+# libae5i_sim_wifi_p2p.so：qinit 只 preload 给 p2ptoolserver 服务；库内部再按进程名
+# （cfmoto_P2p_server）决定是否启动事件轮询，其它进程加载也无副作用。
+$(BUILD)/obj/wifi_p2p_hook.o: core/wifi_p2p_hook.c | $(BUILD)
+	$(CC) $(CFLAGS) -pthread -c $< -o $@
+
+$(WIFI_P2P_HOOK_SO): $(BUILD)/obj/wifi_p2p_hook.o | $(OUT)/usr/local/lib
+	$(LD) -shared -z defs -s -soname libae5i_sim_wifi_p2p.so -o $@ \
 	  $(CRTBEGIN) $< $(CRTEND) $(SYS_LIBS)
 
 $(PLUGIN_DIR)/libae5i_sim_%.so: $(BUILD)/obj/%_plugin.o | $(PLUGIN_DIR)

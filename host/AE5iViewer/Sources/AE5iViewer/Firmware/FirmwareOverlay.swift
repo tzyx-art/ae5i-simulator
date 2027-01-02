@@ -322,6 +322,11 @@ final class FirmwareOverlayBuilder {
         if fm.fileExists(atPath: runtimeOtaHook.path) {
             addFileOverride(runtimeOtaHook, guestPath: "tmp/sp/usr/local/lib/libae5i_sim_ota_hook.so", manifest: &manifest)
         }
+        // p2ptoolserver 专用：Wi-Fi P2P 事件注入钩子（只在 cfmoto_P2p_server 进程生效）
+        let runtimeWifiP2pHook = runtimeDir.appendingPathComponent("usr/local/lib/libae5i_sim_wifi_p2p.so")
+        if fm.fileExists(atPath: runtimeWifiP2pHook.path) {
+            addFileOverride(runtimeWifiP2pHook, guestPath: "tmp/sp/usr/local/lib/libae5i_sim_wifi_p2p.so", manifest: &manifest)
+        }
         if let pluginFiles = try? fm.contentsOfDirectory(at: runtimePlugins, includingPropertiesForKeys: nil) {
             for p in pluginFiles where p.pathExtension == "so" {
                 addFileOverride(p, guestPath: "tmp/sp/usr/local/lib/ae5i-sim/plugins/" + p.lastPathComponent, manifest: &manifest)

@@ -117,17 +117,25 @@ extension AppDelegate {
 
     /// 按下：先按下「下」并保持，短暂间隔后再按住「SET」并保持（顺序不能反）；
     /// 期间不自动松开，由按钮 mouseUp 或窗口失焦触发 rescueComboUp()。
-    /// 固件侧（zlink-os 皮肤 KeyService）识别 DOWN+SET 持续按住 >=5s 进入救砖/安全模式并确保 10086
-    /// 等应急端口；官方固件阈值约 10s，所以鼠标按住约 10 秒再松开即可覆盖两种实现。
+    /// - 自定义固件（zlink 皮肤 KeyService）：DOWN+SET 持续按住 >=5s 进入救砖/安全模式并确保 10086。
+    /// - 原厂固件：Qt 层没有组合键判定；真机由 MCU 把 10s 组合翻成 OTA 键 KEY_OTA(0x1100232)，
+    ///   Launcher 的 BaseWidget::app_key_ota 收到后再启动 p2ptoolserver。
+    ///   这里在 SET 按下满 10s 时补发一次 KEY_OTA（不影响 5s 就触发的自定义固件），
+    ///   随后自动发一次 wifi_p2p.connect 触发器（原厂 p2ptoolserver 还要等手机 Wi-Fi P2P 连上才监听 10086）。
     func rescueComboDown() {
         guard !rescueComboHeld else { return }
         rescueComboHeld = true
         rescueComboSetDownSent = false
+        rescueComboOtaSent = false
         rescueComboGen &+= 1
         rescueComboSetDownWork?.cancel()
         rescueComboSetDownWork = nil
         rescueComboReleaseWork?.cancel()
         rescueComboReleaseWork = nil
+        rescueComboOtaWork?.cancel()
+        rescueComboOtaWork = nil
+        rescueComboP2pWork?.cancel()
+        rescueComboP2pWork = nil
         injectKeyDown(KEY_DOWN)  // 1) 先按下「下」保持住
         rescueComboButton?.setOn(true)
         statusLabel.stringValue = "按住组合键：下 已按下…（稍后按住 SET）"
@@ -137,6 +145,26 @@ extension AppDelegate {
             self.rescueComboSetDownSent = true
             self.injectKeyDown(KEY_SET)  // 2) 再按住「SET」（顺序不可反）
             self.statusLabel.stringValue = "按住组合键：下 + SET 保持中…（约 10 秒后松手；失焦自动松开）"
+            // 3) SET 满 10 秒：补发 OTA 键（模拟 MCU 对组合键的翻译），只发一次
+            let ota = DispatchWorkItem { [weak self] in
+                guard let self = self, self.rescueComboHeld, self.rescueComboSetDownSent,
+                      !self.rescueComboOtaSent else { return }
+                self.rescueComboOtaWork = nil
+                self.rescueComboOtaSent = true
+                self.injectKey(KEY_OTA, mode: 0, hold: 60)
+                self.statusLabel.stringValue = "按住 10 秒：已发 OTA 键 0x1100232（原厂固件 app_key_ota → 启动 p2ptoolserver）"
+                // 4) 等 p2ptoolserver 起来后模拟手机 Wi-Fi P2P 连接（让它进入 listen 10086）
+                let p2p = DispatchWorkItem { [weak self] in
+                    guard let self = self, self.rescueComboOtaSent else { return }
+                    self.rescueComboP2pWork = nil
+                    self.sendTrigger(manifestID: "wifi_p2p", triggerID: "connect", arg: "",
+                                     label: "模拟 Wi-Fi P2P 手机连接")
+                }
+                self.rescueComboP2pWork = p2p
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: p2p)
+            }
+            self.rescueComboOtaWork = ota
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10.0, execute: ota)
         }
         rescueComboSetDownWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
@@ -150,6 +178,8 @@ extension AppDelegate {
         rescueComboSetDownWork = nil
         rescueComboReleaseWork?.cancel()
         rescueComboReleaseWork = nil
+        rescueComboOtaWork?.cancel()   // 未满 10s 松手：取消 OTA 键补发（已发出的 p2p 触发器不追回）
+        rescueComboOtaWork = nil
         rescueComboButton?.setOn(false)
         if rescueComboSetDownSent {
             rescueComboSetDownSent = false

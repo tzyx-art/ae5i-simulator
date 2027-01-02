@@ -261,6 +261,20 @@ static void build_service_env(const rc_service_t *svc, char *out[], int max_out)
         snprintf(preload, sizeof(preload), "%s%s%s",
                  fw_preload, fw_preload[0] ? " " : "", g_platform_preload);
     }
+    /* 4. p2ptoolserver（原厂 10086 的提供者）：额外 preload Wi-Fi P2P 注入钩子。
+     *    钩子只在进程是 cfmoto_P2p_server 时生效；并且 10086 已在监听（自定义固件 v2 p2p
+     *    server 直接 listen）时跳过，不会影响自定义固件的 10086/刷机链路。 */
+    if (!is_launcher && svc && strcmp(svc->name, "p2ptoolserver") == 0) {
+        static const char kP2pHook[] = "/usr/local/lib/libae5i_sim_wifi_p2p.so";
+        if (access(kP2pHook, R_OK) == 0) {
+            size_t used = strlen(preload);
+            size_t need = sizeof(kP2pHook) + (used ? 1 : 0);
+            if (used + need <= sizeof(preload)) {
+                if (used) preload[used++] = ' ';
+                memcpy(preload + used, kP2pHook, sizeof(kP2pHook));
+            }
+        }
+    }
     set_env_kv(out, &n, max_out, "LD_PRELOAD", preload);
 }
 
