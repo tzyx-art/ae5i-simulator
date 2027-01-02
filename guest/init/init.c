@@ -1209,6 +1209,53 @@ static void spawn_carplayd(void) {
     run_bg("zcarplayd", script, "/tmp/sp/log/zcarplayd.log");
 }
 
+/* 采集 guest 当前所有 TCP LISTEN（state 0A）的本地端口，升序去重后写入
+ * "22 10086 10950 18080" 这样的空格分隔串；无监听则写空串。
+ * 数据源是内核 /proc/net/tcp + /proc/net/tcp6，不依赖任何固件进程：
+ * 原厂 / v0.25 / v0.26、legacy 与 init.rc 模式都能如实反映端口监听状态。
+ * 注：只统计 TCP LISTEN（用户所说的“监听端口”即 OTA/10086/18080/sshd 等 TCP 服务）；
+ * UDP 只有 bind 没有 listen 语义，且大量进程会绑定临时 UDP 端口，列出来只会刷屏。 */
+static void collect_listen_ports(char *out, size_t cap) {
+    if (cap == 0) return;
+    out[0] = 0;
+    if (cap < 8) return;
+    int ports[64];
+    int n = 0;
+    static const char *const files[2] = { "/proc/net/tcp", "/proc/net/tcp6" };
+    for (int fi = 0; fi < 2; ++fi) {
+        FILE *f = fopen(files[fi], "r");
+        if (!f) continue;
+        char line[256];
+        int first = 1;
+        while (fgets(line, sizeof line, f)) {
+            if (first) { first = 0; continue; } /* 跳过表头 sl local_address ... */
+            /* 行格式：sl local_address(HEXIP:HEXPORT) rem_address st ... */
+            unsigned int lport = 0, st = 0;
+            if (sscanf(line, " %*u: %*[0-9A-Fa-f]:%x %*[0-9A-Fa-f]:%*x %x",
+                       &lport, &st) != 2) continue;
+            if (st != 0x0A || lport == 0 || lport > 65535) continue;
+            int dup = 0;
+            for (int i = 0; i < n; ++i) {
+                if (ports[i] == (int)lport) { dup = 1; break; }
+            }
+            if (!dup && n < (int)(sizeof ports / sizeof ports[0])) ports[n++] = (int)lport;
+        }
+        fclose(f);
+    }
+    /* 插入排序（端口数量很少） */
+    for (int i = 1; i < n; ++i) {
+        int v = ports[i], j = i - 1;
+        while (j >= 0 && ports[j] > v) { ports[j + 1] = ports[j]; --j; }
+        ports[j + 1] = v;
+    }
+    size_t used = 0;
+    for (int i = 0; i < n; ++i) {
+        int w = snprintf(out + used, cap - used, "%s%d", i ? " " : "", ports[i]);
+        if (w < 0 || (size_t)w >= cap - used) { out[used] = 0; break; }
+        used += (size_t)w;
+    }
+}
+
 /* 串口控制通道（/dev/ttyAMA2 ↔ Host unix socket /tmp/ae5i-ser2.sock）
  * 完全替代旧的模拟器注入 SSH(dropbear) 方案；22 端口现在只由固件自身用户态 sshd 决定。
  * Host → guest（逐行）：
@@ -1331,6 +1378,10 @@ static void spawn_simctl(void) {
     size_t last_len = 0;
     last_tel[0] = 0;
     long last_tel_push_ms = 0;
+    char last_ports[512];
+    last_ports[0] = 0;
+    int ports_known = 0; /* 首次扫描完（哪怕是空列表）必须上报一次，让 Host 区分“未知”与“无监听” */
+    long last_ports_check_ms = 0;
 
     for (;;) {
         struct pollfd pfd;
@@ -1417,6 +1468,24 @@ static void spawn_simctl(void) {
                         last_tel_push_ms = nowms;
                     }
                 }
+            }
+        }
+        /* 每 ~500ms 抓一次 TCP LISTEN 端口；首次必发（含空列表），之后仅在集合变化时推送：
+         *   PORTS 10086 10950 18080\n
+         * Host 据此实时刷新状态栏的监听端口（10086 由原厂 p2ptoolserver 晚些拉起时也能同步出现）。
+         * 走独立节流，不受上面遥测 400ms 节流影响；一行的串口开销可忽略。 */
+        if (nowms - last_ports_check_ms >= 500) {
+            last_ports_check_ms = nowms;
+            char cur[256];
+            collect_listen_ports(cur, sizeof cur);
+            if (!ports_known || strcmp(cur, last_ports) != 0) {
+                char out[300];
+                int on;
+                if (cur[0]) on = snprintf(out, sizeof out, "PORTS %s\n", cur);
+                else on = snprintf(out, sizeof out, "PORTS\n");
+                if (on > 0) simctl_send(fd, out, (size_t)on);
+                snprintf(last_ports, sizeof last_ports, "%s", cur);
+                ports_known = 1;
             }
         }
     }

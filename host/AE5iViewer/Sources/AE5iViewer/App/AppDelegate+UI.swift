@@ -179,6 +179,7 @@ extension AppDelegate {
         sc.addSubview(connLabel)
         modeLabel = glassLabel("模式：—", x: 640, y: 8, w: 368, h: 14,
                                font: glassMono(9.2, .medium), color: GlassColor.teal, align: .right)
+        modeLabel.toolTip = "运行时在此实时显示固件正在监听的 TCP 端口"
         sc.addSubview(modeLabel)
         content.addSubview(statusCard)
 

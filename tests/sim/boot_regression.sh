@@ -84,6 +84,12 @@ run_case() {
     else
       echo "  PASS stock guest 10086 probe (KEY_OTA -> p2ptoolserver -> wifi_p2p connect -> listen 10086)"
     fi
+    # 状态栏端口实时显示：10086 打开后 Host 右上状态栏应同步出现 10086（guest PORTS 上报 -> /state）
+    if python3 "$ROOT/tests/sim/ports_probe.py" --timeout 10 10086; then
+      echo "  PASS stock host port status probe (10086 shown in status bar)"
+    else
+      echo "  FAIL stock: host port status probe failed (10086 not shown)"; ok=0; FAIL=1
+    fi
   fi
   if [ "$name" = "v025" ] && [ "${SKIP_GUEST_PROBE:-0}" != "1" ] && [ "$ok" = 1 ]; then
     if ! python3 "$ROOT/tests/sim/guest_props_probe.py"; then
@@ -121,6 +127,12 @@ run_case() {
       echo "  FAIL v026: guest ancs probe failed"; ok=0; FAIL=1
     else
       echo "  PASS v026 guest ancs probe (events -> mock ANCS -> zancsd -> zlink-notify.log -> toast)"
+    fi
+    # 状态栏端口实时显示：自定义固件 10086 / 10950 / 18080 应全部出现在 Host 状态栏与 /state.listenPorts
+    if python3 "$ROOT/tests/sim/ports_probe.py" --timeout 12 10086 10950 18080; then
+      echo "  PASS v026 host port status probe (10086 10950 18080 shown in status bar)"
+    else
+      echo "  FAIL v026: host port status probe failed (10086 10950 18080 not all shown)"; ok=0; FAIL=1
     fi
   fi
   [ "$ok" = 1 ] && echo "  PASS $name (${waited}s)"

@@ -53,6 +53,8 @@ curl -s http://127.0.0.1:$P/health
 | `firmware` / `firmwareOverlay` / `overlayBuilding` | 所选 BIN、合成 initramfs 路径、是否仍在合成 |
 | `selectedTab` | 0 仪表 / 1 控制器 / 2 电池 |
 | `status` | Host 状态栏文字（如启动失败原因、Launcher 已退出） |
+| `modeText` | 状态栏右上「平台：AE5i · 完全仿真 · 监听 …」文案（实时 TCP 监听端口） |
+| `listenPorts` / `listenPortsKnown` | guest init 扫描 `/proc/net/tcp{,6}` 上报的当前 TCP LISTEN 端口（升序）；`known=false` 表示本轮尚未收到首次上报 |
 | `gearState` / `gearBeforeReverse` | 档位：0 P / 1 经济 E / 2 街道 D / 3 运动 S / 4 助力 A / 5 倒车 R；长按降档进 R 后记住原档位 |
 | `cruiseOn` / `leftBrakeOn` / `rightBrakeOn` / `throttleSlider` / `throttleReturning` | 当前物理输入状态 |
 | `controllerConfig` / `batteryConfig` | Host 侧插件参数表（实时下发给 guest `.conf`） |

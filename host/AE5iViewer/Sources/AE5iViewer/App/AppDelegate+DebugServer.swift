@@ -97,6 +97,10 @@ extension AppDelegate {
             if let fs = fullSimStore?.state { s["flashState"] = fs.asDictionary }
             s["selectedTab"] = tabControl?.selectedIndex ?? -1
             s["status"] = statusLabel?.stringValue ?? ""
+            /* 状态栏右上的模式/端口文案，以及固件实时 TCP 监听端口（断言状态栏同步用） */
+            s["modeText"] = modeLabel?.stringValue ?? ""
+            s["listenPorts"] = listenPorts
+            s["listenPortsKnown"] = listenPortsKnown
             s["gearState"] = gearState
             s["gearBeforeReverse"] = gearBeforeReverse ?? -1
             s["cruiseOn"] = cruiseOn

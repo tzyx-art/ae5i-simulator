@@ -20,7 +20,20 @@ extension AppDelegate {
             titleLabel?.stringValue = "外部 QEMU 查看模式"
             modeLabel?.stringValue = "模式：外部进程"
         } else if running {
-            modeLabel?.stringValue = "平台：AE5i · 完全仿真 · 10950 可刷写"
+            /* 状态栏实时显示固件正在监听的 TCP 端口（来自 guest 的 PORTS 上报，随 10086 等端口开关同步刷新）。
+             * 不要在标签里写死 10950：只有固件真的在监听时才会出现在列表里。 */
+            let portsText: String
+            if !listenPortsKnown {
+                portsText = "监听端口 检测中…"
+            } else if listenPorts.isEmpty {
+                portsText = "监听端口 无"
+            } else {
+                portsText = "监听 " + listenPorts.map(String.init).joined(separator: " ")
+            }
+            modeLabel?.stringValue = "平台：AE5i · 完全仿真 · \(portsText)"
+            modeLabel?.toolTip = listenPortsKnown
+                ? "当前固件监听的 TCP 端口（guest /proc/net/tcp 实时上报）：" + (listenPorts.isEmpty ? "无" : listenPorts.map(String.init).joined(separator: " "))
+                : "等待固件上报监听端口…"
         } else {
             modeLabel?.stringValue = "平台：AE5i · Cortex-A9 单核"
         }
@@ -60,6 +73,8 @@ extension AppDelegate {
         brakeOffWork?.cancel()
         brakeOffWork = nil
         telemetry.removeAll()
+        listenPorts = []
+        listenPortsKnown = false
         vcuView?.reset()
         batteryView?.reset()
         qemuReady = false
@@ -124,6 +139,8 @@ extension AppDelegate {
         brakeOffWork = nil
         controlReady = false
         telemetry.removeAll()
+        listenPorts = []
+        listenPortsKnown = false
         vcuView?.reset()
         batteryView?.reset()
         qemu.stop()

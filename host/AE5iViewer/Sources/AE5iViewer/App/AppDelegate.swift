@@ -156,6 +156,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var brakeOffWork: DispatchWorkItem?
 
     var statePushPending = false
+    // 当前固件实时 TCP 监听端口（guest qinit 每 500ms 扫 /proc/net/tcp{,6} 后经 ttyAMA2 上报 PORTS ...）。
+    // listenPortsKnown=false 表示本轮开机后还没收到第一次上报（状态栏显示“检测中”）。
+    var listenPorts: [Int] = []
+    var listenPortsKnown = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         signal(SIGPIPE, SIG_IGN)
@@ -181,7 +185,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.controlReady = false
             self.connLabel.stringValue = "控制通道：已断开，等待重连…"
             self.connLabel.textColor = GlassColor.amber
+            self.listenPorts = []
+            self.listenPortsKnown = false
+            self.refreshLaunchControls()
             self.vlog("sim control disconnected")
+        }
+        control.onPorts = { [weak self] ports in
+            guard let self = self else { return }
+            if !self.listenPortsKnown || self.listenPorts != ports {
+                self.listenPortsKnown = true
+                self.listenPorts = ports
+                let desc = ports.isEmpty ? "none" : ports.map(String.init).joined(separator: " ")
+                self.vlog("listen ports: \(desc)")
+                self.refreshLaunchControls()
+            }
         }
         control.onTelemetry = { [weak self] dict in
             guard let self = self else { return }

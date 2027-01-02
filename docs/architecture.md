@@ -7,7 +7,7 @@
 │  AppDelegate/Boot/Input/Runtime/UI                                                              │
 │  FirmwareOverlayBuilder：GEMINI 校验 + 从用户 BIN 解包 rootfs./spsdk./spapp. + 叠加 runtime/platform │
 │  QEMUController：启动 qemu-arm-softmmu（-M vexpress-a9, -display none, 3 个串口）                  │
-│  SimControlClient：连接 /tmp/ae5i-ser2.sock，发送 CTRL / KEY / TRIGGER，接收 TELEMETRY           │
+│  SimControlClient：连接 /tmp/ae5i-ser2.sock，发送 CTRL / KEY / TRIGGER，接收 TELEMETRY / PORTS  │
 │  TriggerManifest：读取 sim-runtime/triggers/*.json，动态生成右侧触发器按钮                        │
 │  VcuDashboardView：12 张玻璃卡展示 telemetry 信号                                                │
 └───────────────────────────────┬────────────────────────────────────────────────────────────────┘
@@ -18,7 +18,7 @@
 │   · /dev/__properties__（libcutils trie 布局）+ /dev/socket/property_service（ro/persist/ctl.*）  │
 │   · 开机动画 / bootlogo / spawn_simctl；原厂应用层完全来自用户 BIN                               │
 │   · spawn_simctl：独占 ttyAMA2，接收 CTRL/KEY/TRIGGER 原子写 /tmp/sp/{controls,ae5.key,trigger}   │
-│     推送 TELEMETRY（限速 ≥400ms/条，因为 115200 串口约 11KB/s）                                    │
+│     推送 TELEMETRY（限速 ≥400ms/条，因为 115200 串口约 11KB/s）与 PORTS（TCP LISTEN 变化时）      │
 │  libae5i_sim_core.so（LD_PRELOAD 进 Launcher）                                                  │
 │   · 插件加载（ABI v2）/ DEVICE 路径拦截分发                                                      │
 │   · 线程安全命名信号表（192 项）                                                                │
@@ -63,6 +63,7 @@ telemetry：每 200ms 将信号表写 /tmp/sp/telemetry.env；init simctl 变化
 ### 2.3 遥测 → Host
 - TTY 线路速率 115200 bps ≈ 11KB/s；全量 49 项信号一行约 1.3KB。init 将推送限制为最多 2.5Hz，避免队列积压导致遥测延迟数秒并挤占控制命令。
 - Host `SimControlClient` 解析 `TELEMETRY k=v ...` 后回主线程更新 `telemetry` 与 `vcuView`；`VcuDashboardView` 只在数值变化时更新 label。
+- **监听端口实时上报**：init 的 simctl 每 ~500ms 扫 `/proc/net/tcp` + `/proc/net/tcp6` 的 TCP LISTEN（state 0A）端口，首次（含空列表）及集合变化时发一行 `PORTS 10086 10950 18080`（按端口号升序去重；无监听则 `PORTS`）。Host 收到后更新 `listenPorts` / `listenPortsKnown`，并在状态栏右上（`modeLabel`）显示「平台：AE5i · 完全仿真 · 监听 10086 10950 18080」（无监听显示「监听端口 无」，首次上报前显示「检测中…」）；`/state` 同步暴露 `listenPorts`、`listenPortsKnown`、`modeText` 供回归断言。该机制不依赖固件进程名或端口清单，原厂固件拉起 `p2ptoolserver` 监听 10086 时同步出现。
 
 ## 3. 插件运行时与信号表（ABI v2）
 
@@ -111,7 +112,7 @@ telemetry：每 200ms 将信号表写 /tmp/sp/telemetry.env；init simctl 变化
 - `Core/Constants.swift`：窗口 1480×900，仪表画面 `(16,176,1024,600)`，侧栏 `(1056,16,408,872)`。
 - `Core/SimPaths.swift`：资源/VM/运行时/platform/triggers/工具路径解析与环境变量覆盖。
 - `Core/QEMUController.swift`：QEMU 进程参数；移除 `qssh=1`；保留 2222 端口转发但由固件 sshd 决定。
-- `Core/SimControlClient.swift`：Unix socket 串口客户端（250ms 重连、非阻塞写、行解析 TELEMETRY）。
+- `Core/SimControlClient.swift`：Unix socket 串口客户端（250ms 重连、非阻塞写、行解析 TELEMETRY / PORTS）。
 - `Core/TriggerManifest.swift`：解析 `triggers/*.json`。
 - `Firmware/FirmwareOverlay.swift`：GEMINI 校验与 initramfs 合成。
 - `UI/Glass.swift`：`AmbientBackgroundView`、`GlassCard`（macOS 26+ `NSGlassEffectView`，旧系统半透明回退）、`ClosureButton`（`.glass` bezel + 半透明底）、`glassLabel`、`FlippedView`。

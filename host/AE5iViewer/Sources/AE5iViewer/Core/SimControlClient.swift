@@ -7,11 +7,12 @@ import Darwin
 /// - 不需要模拟器内置 SSH 服务，也不依赖固件用户态网络；
 /// - 22 端口现在只由固件自身用户态程序（如 sshd）决定是否暴露；
 /// - 逐行协议：CTRL / KEY / TRIGGER / PING → guest simctl 原子写 /tmp/sp/{controls,ae5.key,trigger}；
-///   guest → Host 推送 TELEMETRY key=value ...
+///   guest → Host 推送 TELEMETRY key=value ...、PORTS <port> ...（当前 TCP LISTEN 端口，变化时推送）
 final class SimControlClient {
     var onConnected: (() -> Void)?
     var onDisconnected: (() -> Void)?
     var onTelemetry: (([String: String]) -> Void)?
+    var onPorts: (([Int]) -> Void)?
     var onOtaFlash: ((String) -> Void)?
 
     private let queue = DispatchQueue(label: "ae5i.sim.control")
@@ -169,6 +170,14 @@ final class SimControlClient {
             if !fname.isEmpty {
                 DispatchQueue.main.async { [weak self] in self?.onOtaFlash?(fname) }
             }
+            return
+        }
+        if line.hasPrefix("PORTS") && (line.count == 5 || line.hasPrefix("PORTS ")) {
+            let payload = line.count == 5 ? "" : String(line.dropFirst("PORTS ".count))
+            let ports = payload.split(whereSeparator: { $0 == " " || $0 == "\t" })
+                .compactMap { Int($0) }
+                .filter { $0 > 0 && $0 <= 65535 }
+            DispatchQueue.main.async { [weak self] in self?.onPorts?(ports) }
             return
         }
         if line.hasPrefix("TELEMETRY ") {
