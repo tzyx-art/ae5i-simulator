@@ -19,7 +19,7 @@ ZLINK="${ZLINK_OS_DIR:-$ROOT/../zlink-os}"
 FW_STOCK="${FW_STOCK:-$ZLINK/GEMINI_PACK_SW.1.01.15.BIN}"
 FW_V025="${FW_V025:-$ZLINK/artifacts/firmware/zlink_ui_v0.25.BIN}"
 FW_V026="${FW_V026:-$ZLINK/artifacts/firmware/zlink_ui_v0.26.BIN}"
-FW_V028="${FW_V028:-$ZLINK/artifacts/firmware/zlink_ui_v0.28.BIN}"
+FW_V029="${FW_V029:-$ZLINK/artifacts/firmware/zlink_ui_v0.29.BIN}"
 FW_POISON="${FW_POISON:-$ZLINK/artifacts/firmware/zlink_ui_enabled_test.BIN}"
 CONSOLE=/tmp/ae5i-console.log
 OUT="${OUT_DIR:-/tmp/ae5i-regression}"
@@ -55,6 +55,12 @@ run_case() {
   [ -f "$bin" ] || { echo "SKIP $name: missing $bin"; return; }
   cleanup_procs
   rm -f "$CONSOLE" /tmp/ae5i-host.log /tmp/ae5i-qemu.log
+  if [ "$name" = "v029" ]; then
+    # 预置“历史遗留/demo”通知行：验证 v0.29 开机只记基线不回放（不再出现开机弹窗）
+    mkdir -p "$REGRESSION_FULLSIM/userdata/zlink"
+    printf 'notify_bell\tOLD-DEMO\tboot-should-not-show\nnotify_wechat\tOLD-DEMO-WX\tboot-should-not-show\nnotify_qq\tOLD-DEMO-QQ\tboot-should-not-show\n' \
+      > "$REGRESSION_FULLSIM/userdata/zlink/zlink-notify.log"
+  fi
   echo "== case $name: $(basename "$bin")"
   AE5I_FULL_SIM_DIR="$REGRESSION_FULLSIM" \
   AE5I_SIM_RUNTIME_DIR="$RUNTIME" AE5I_FIRMWARE_BIN="$bin" AE5I_AUTOSTART=1 \
@@ -144,13 +150,32 @@ run_case() {
       echo "  FAIL v026: host port status probe failed (10086 10950 18080 not all shown)"; ok=0; FAIL=1
     fi
   fi
-  if [ "$name" = "v028" ] && [ "${SKIP_GUEST_PROBE:-0}" != "1" ] && [ "$ok" = 1 ]; then
+  if [ "$name" = "v029" ] && [ "${SKIP_GUEST_PROBE:-0}" != "1" ] && [ "$ok" = 1 ]; then
+    # 开机不回放历史通知（v0.29）：zui2.log 同目录跨用例是追加文件，只看「本次启动 primed 之后」
+    # 到探针触发之前的内容：应出现 primed lines=3（预置了 3 行旧通知），且无 OLD-DEMO / shown=。
+    ZUI="$REGRESSION_FULLSIM/userdata/zlink/zui2.log"
+    LASTBOOT="$(awk '/notify_file primed/{buf=""; next} {buf=buf $0 "\n"} END{printf "%s", buf}' "$ZUI" 2>/dev/null || true)"
+    if ! grep -q "notify_file primed lines=3" "$ZUI" 2>/dev/null; then
+      echo "  FAIL v029: boot did not log 'notify_file primed lines=3' (preseeded history not suppressed as expected)"; ok=0; FAIL=1
+    elif printf '%s' "$LASTBOOT" | grep -q "OLD-DEMO"; then
+      echo "  FAIL v029: old persisted notifications were replayed at boot (toast for OLD-DEMO)"; ok=0; FAIL=1
+    elif printf '%s' "$LASTBOOT" | grep -q "notify_file shown="; then
+      echo "  FAIL v029: history lines shown at boot (notify_file shown= after primed, before any trigger)"; ok=0; FAIL=1
+    else
+      echo "  PASS v029 boot: history notifications not replayed (OLD-DEMO lines suppressed)"
+    fi
+    # 模拟器下方「模拟通知」按钮注入的新通知仍应正常走 ANCS → zancsd → zlink-notify.log → toast
+    if python3 "$ROOT/tests/sim/ancs_probe.py"; then
+      echo "  PASS v029 guest ancs probe (new button triggers still toast after baseline)"
+    else
+      echo "  FAIL v029: guest ancs probe failed"; ok=0; FAIL=1
+    fi
     # BLE 救援刷机端到端：zlink-rescue 拉起 zlink-ble-ota → dlopen 假栈 → 模拟 iPhone
     # 连接/写/MTU → 字节流桥到 10950 → VERSION/START/DATA/END 回包经 TX 通知回传。
     if python3 "$ROOT/tests/sim/ble_ota_probe.py"; then
-      echo "  PASS v028 ble rescue bridge probe (zlink-ble-ota -> fake GATT -> local 10950 -> tx notify)"
+      echo "  PASS v029 ble rescue bridge probe (zlink-ble-ota -> fake GATT -> local 10950 -> tx notify)"
     else
-      echo "  FAIL v028: ble rescue bridge probe failed"; ok=0; FAIL=1
+      echo "  FAIL v029: ble rescue bridge probe failed"; ok=0; FAIL=1
     fi
   fi
   [ "$ok" = 1 ] && echo "  PASS $name (${waited}s)"
@@ -162,8 +187,9 @@ run_case stock "$FW_STOCK" 40 "property service ready" "first_frame ms=" "${LATE
 run_case v025 "$FW_V025" 40 "property service ready" "first_frame ms=" "started p2ptoolserver" "started nwserver" "nvm profile=cfmoto_8368_U_5_inch_cfg" "nvm default seeded: btlib.ini" "started bluetooth_server" "/usr/local/lib/BW2231" "${LATERC_MARKERS[@]}"
 # v0.26：新增 zancsd（ANCS 订阅）由 sdk-boot 拉起；探针再验证 ANCS 回调→通知文件→toast 全链路
 run_case v026 "$FW_V026" 40 "property service ready" "first_frame ms=" "started zancsd" "started nwserver" "nvm default seeded: btlib.ini" "started bluetooth_server" "/usr/local/lib/BW2231" "${LATERC_MARKERS[@]}"
-# v0.28：新增 zlink-ble-ota（BLE 救援刷机桥，由 zlink-rescue 拉起）；探针走假蓝牙栈 + 10950 端到端
-run_case v028 "$FW_V028" 40 "property service ready" "first_frame ms=" "started zancsd" "nvm default seeded: btlib.ini" "started bluetooth_server" "/usr/local/lib/BW2231" "${LATERC_MARKERS[@]}"
+# v0.29：含 zancsd（v0.26）、zlink-ble-ota（v0.28）与「开机不回放历史通知」（v0.29）；
+# 探针先验证旧通知行被忽略、按钮注入的新通知仍弹 toast，再走 BLE 救援桥 + 10950 端到端
+run_case v029 "$FW_V029" 40 "property service ready" "first_frame ms=" "started zancsd" "nvm default seeded: btlib.ini" "started bluetooth_server" "/usr/local/lib/BW2231" "${LATERC_MARKERS[@]}"
 # synthetic init.rc：验证启动阶段 trigger 顺序与去重（经 AE5I_SIM_PLATFORM_DIR 以 platform 树覆盖 /init.rc）
 # 预期：late-init 内 trigger early-boot/boot 已执行 → qinit 外部序列跳过（各一条 skipped），
 #       固件运行期属性动作再 trigger boot 仍执行一次 → rc trigger boot 共 2 次。
