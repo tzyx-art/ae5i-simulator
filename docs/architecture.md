@@ -62,6 +62,7 @@ telemetry：每 200ms 将信号表写 /tmp/sp/telemetry.env；init simctl 变化
 
 ### 2.3 遥测 → Host
 - TTY 线路速率 115200 bps ≈ 11KB/s；全量 49 项信号一行约 1.3KB。init 将推送限制为最多 2.5Hz，避免队列积压导致遥测延迟数秒并挤占控制命令。
+- **BLE 救援刷机桥（v0.28+ 固件）**：`zlink-rescue` 拉起 `/usr/local/bin/zlink-ble-ota`；它 `dlopen` 模拟器注入的 `libbt-ipc-ble-mock.so`（不替换真 `libbt-ipc.so`），注册 GATT 回调后由 mock 读 `/tmp/sp/ble-ota.in`（`connect` / `mtu N` / `write <hex>` / `disconnect`）回调 event 2/14/5/3；桥把 RX 字节流灌给 `127.0.0.1:10950`，把 10950 回包经 `BleGattMgr_WriteData` 追加到 `/tmp/sp/ble-ota.tx`（每行一段 hex notify）。`tests/sim/ble_ota_probe.py` 在 v0.28 用例中验证 VERSION/START/DATA/END 全链路及断开后 10086 不受影响。
 - Host `SimControlClient` 解析 `TELEMETRY k=v ...` 后回主线程更新 `telemetry` 与 `vcuView`；`VcuDashboardView` 只在数值变化时更新 label。
 - **监听端口实时上报**：init 的 simctl 每 ~500ms 扫 `/proc/net/tcp` + `/proc/net/tcp6` 的 TCP LISTEN（state 0A）端口，首次（含空列表）及集合变化时发一行 `PORTS 10086 10950 18080`（按端口号升序去重；无监听则 `PORTS`）。Host 收到后更新 `listenPorts` / `listenPortsKnown`，并在状态栏右上（`modeLabel`）显示「平台：AE5i · 完全仿真 · 监听 10086 10950 18080」（无监听显示「监听端口 无」，首次上报前显示「检测中…」）；`/state` 同步暴露 `listenPorts`、`listenPortsKnown`、`modeText` 供回归断言。该机制不依赖固件进程名或端口清单，原厂固件拉起 `p2ptoolserver` 监听 10086 时同步出现。
 

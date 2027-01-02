@@ -343,6 +343,12 @@ final class FirmwareOverlayBuilder {
         if fm.fileExists(atPath: runtimeAncsMock.path) {
             addFileOverride(runtimeAncsMock, guestPath: "tmp/sp/usr/local/lib/libbt-ipc-ancs-mock.so", manifest: &manifest)
         }
+        // 模拟器专用 libbt-ipc BLE GATT Server 假栈：只给 zlink-ble-ota 用（BLE 救援刷机桥优先 dlopen 它）。
+        // 同样不替换真的 libbt-ipc.so：bluetooth_server / zancsd 照旧走真库。
+        let runtimeBleMock = runtimeDir.appendingPathComponent("usr/local/lib/libbt-ipc-ble-mock.so")
+        if fm.fileExists(atPath: runtimeBleMock.path) {
+            addFileOverride(runtimeBleMock, guestPath: "tmp/sp/usr/local/lib/libbt-ipc-ble-mock.so", manifest: &manifest)
+        }
         // 7. 开机动画使用固件自带 bootanim.zpk（若存在）
         if let boot = manifest["tmp/sp/application/assets/bootanim.zpk"] {
             ensureParents("tmp/sp/bootanim.zpk", in: &manifest)

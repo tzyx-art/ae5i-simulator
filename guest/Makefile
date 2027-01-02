@@ -33,6 +33,7 @@ INIT_BIN := $(OUT)/init
 PROBE_BIN := $(OUT)/usr/local/bin/cfcp_probe
 # 模拟器专用 libbt-ipc ANCS 假栈：zancsd 在模拟器固件里优先 dlopen 它（真机无此文件用真库）
 ANCS_MOCK_SO := $(OUT)/usr/local/lib/libbt-ipc-ancs-mock.so
+BLE_MOCK_SO := $(OUT)/usr/local/lib/libbt-ipc-ble-mock.so
 
 # 解耦的硬件域插件：每个 .so 独立模拟真实硬件/传感器/协议桥，可单独增删。
 PLUGINS := cfcp switches hall controller battery thermals abs_tcs tpms telemetry iphone_notify keyinject wifi_p2p
@@ -43,7 +44,7 @@ MANIFESTS := $(wildcard plugins/*/manifest.json)
 
 all: guest
 
-guest: $(INIT_BIN) $(CORE_SO) $(OTA_HOOK_SO) $(WIFI_P2P_HOOK_SO) $(PROBE_BIN) $(ANCS_MOCK_SO) $(PLUGIN_SOS) manifests
+guest: $(INIT_BIN) $(CORE_SO) $(OTA_HOOK_SO) $(WIFI_P2P_HOOK_SO) $(PROBE_BIN) $(ANCS_MOCK_SO) $(BLE_MOCK_SO) $(PLUGIN_SOS) manifests
 
 $(BUILD):
 	mkdir -p $(BUILD)/obj
@@ -114,6 +115,16 @@ $(BUILD)/obj/bt_ipc_ancs_mock.o: mocks/bt_ipc_ancs_mock.c | $(BUILD)
 
 $(ANCS_MOCK_SO): $(BUILD)/obj/bt_ipc_ancs_mock.o | $(OUT)/usr/local/lib
 	$(LD) -shared -z defs -s -soname libbt-ipc-ancs-mock.so -o $@ \
+	  $(CRTBEGIN) $< $(CRTEND) $(SYS_LIBS)
+
+# libbt-ipc BLE GATT Server 假栈：只被 zlink-ble-ota（rescue 拉起的 BLE 救援刷机桥）dlopen，
+# 导出 BleInit/regGattCallback/regGattUuid/addPrimaryService/addCharacService/addAllService/WriteData 等；
+# 后台线程读 /tmp/sp/ble-ota.in 模拟 iPhone 的连接/写/MTU 事件，WriteData 追加到 /tmp/sp/ble-ota.tx。
+$(BUILD)/obj/bt_ipc_ble_mock.o: mocks/bt_ipc_ble_mock.c | $(BUILD)
+	$(CC) $(CFLAGS) -pthread -c $< -o $@
+
+$(BLE_MOCK_SO): $(BUILD)/obj/bt_ipc_ble_mock.o | $(OUT)/usr/local/lib
+	$(LD) -shared -z defs -s -soname libbt-ipc-ble-mock.so -o $@ \
 	  $(CRTBEGIN) $< $(CRTEND) $(SYS_LIBS)
 
 $(BUILD)/obj/example_sensor.o: examples/example_sensor.c include/ae5i_sim_plugin.h | $(BUILD)

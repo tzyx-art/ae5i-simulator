@@ -19,6 +19,7 @@ ZLINK="${ZLINK_OS_DIR:-$ROOT/../zlink-os}"
 FW_STOCK="${FW_STOCK:-$ZLINK/GEMINI_PACK_SW.1.01.15.BIN}"
 FW_V025="${FW_V025:-$ZLINK/artifacts/firmware/zlink_ui_v0.25.BIN}"
 FW_V026="${FW_V026:-$ZLINK/artifacts/firmware/zlink_ui_v0.26.BIN}"
+FW_V028="${FW_V028:-$ZLINK/artifacts/firmware/zlink_ui_v0.28.BIN}"
 FW_POISON="${FW_POISON:-$ZLINK/artifacts/firmware/zlink_ui_enabled_test.BIN}"
 CONSOLE=/tmp/ae5i-console.log
 OUT="${OUT_DIR:-/tmp/ae5i-regression}"
@@ -135,6 +136,15 @@ run_case() {
       echo "  FAIL v026: host port status probe failed (10086 10950 18080 not all shown)"; ok=0; FAIL=1
     fi
   fi
+  if [ "$name" = "v028" ] && [ "${SKIP_GUEST_PROBE:-0}" != "1" ] && [ "$ok" = 1 ]; then
+    # BLE 救援刷机端到端：zlink-rescue 拉起 zlink-ble-ota → dlopen 假栈 → 模拟 iPhone
+    # 连接/写/MTU → 字节流桥到 10950 → VERSION/START/DATA/END 回包经 TX 通知回传。
+    if python3 "$ROOT/tests/sim/ble_ota_probe.py"; then
+      echo "  PASS v028 ble rescue bridge probe (zlink-ble-ota -> fake GATT -> local 10950 -> tx notify)"
+    else
+      echo "  FAIL v028: ble rescue bridge probe failed"; ok=0; FAIL=1
+    fi
+  fi
   [ "$ok" = 1 ] && echo "  PASS $name (${waited}s)"
   kill -9 "$app_pid" 2>/dev/null || true
 }
@@ -144,6 +154,8 @@ run_case stock "$FW_STOCK" 40 "property service ready" "first_frame ms=" "${LATE
 run_case v025 "$FW_V025" 40 "property service ready" "first_frame ms=" "started p2ptoolserver" "started nwserver" "nvm profile=cfmoto_8368_U_5_inch_cfg" "nvm default seeded: btlib.ini" "started bluetooth_server" "/usr/local/lib/BW2231" "${LATERC_MARKERS[@]}"
 # v0.26：新增 zancsd（ANCS 订阅）由 sdk-boot 拉起；探针再验证 ANCS 回调→通知文件→toast 全链路
 run_case v026 "$FW_V026" 40 "property service ready" "first_frame ms=" "started zancsd" "started nwserver" "nvm default seeded: btlib.ini" "started bluetooth_server" "/usr/local/lib/BW2231" "${LATERC_MARKERS[@]}"
+# v0.28：新增 zlink-ble-ota（BLE 救援刷机桥，由 zlink-rescue 拉起）；探针走假蓝牙栈 + 10950 端到端
+run_case v028 "$FW_V028" 40 "property service ready" "first_frame ms=" "started zancsd" "nvm default seeded: btlib.ini" "started bluetooth_server" "/usr/local/lib/BW2231" "${LATERC_MARKERS[@]}"
 # synthetic init.rc：验证启动阶段 trigger 顺序与去重（经 AE5I_SIM_PLATFORM_DIR 以 platform 树覆盖 /init.rc）
 # 预期：late-init 内 trigger early-boot/boot 已执行 → qinit 外部序列跳过（各一条 skipped），
 #       固件运行期属性动作再 trigger boot 仍执行一次 → rc trigger boot 共 2 次。
