@@ -70,6 +70,9 @@ static unsigned char g_set_item2[8]  = { 0x00, 0x01, 0x02, 0x40, 0x00, 0x00, 0x0
 static unsigned char g_set_item3[10] = { 0x01, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00 };
 static unsigned char g_set_item4[8]  = { 0x50, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00 };
 static unsigned char g_set_item6[8]  = { 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+/* Bumped on any host SET_ITEM write; netlink RX rebuilds the stream immediately so a stale
+ * pre-write report is not delivered after the MCU accepted a new setting. */
+static volatile unsigned g_set_gen;
 
 static uint64_t mono_ms(void) { return sim_mono_ms(); }
 
@@ -285,6 +288,12 @@ static void build_stream(void) {
     cruise_p[1] = (unsigned char)(cs & 0xff);
     append_frame(PROP_CRUISE_SHOCK, cruise_p, sizeof cruise_p);
 
+    /* 转向灯/双闪是 350ms 半周期相位，必须被 50ms UI 轮询稳定采到。16 帧顺序流里
+     * indicator_lamp 每周期只出现一次（3ms/帧≈48ms，QEMU 下更慢会到 ~70ms，造成
+     * 250/450ms 级采样抖动）。周期中点再补发一帧同快照 indicator_lamp，使指示帧
+     * 更新间隔减半，UI 50ms 采样基本落在 300-400ms 量化格内。 */
+    append_frame(PROP_INDICATOR_LAMP, lamp, sizeof lamp);
+
     append_frame(PROP_SET_ITEM1, g_set_item1, sizeof g_set_item1);
     append_frame(PROP_SET_ITEM2, g_set_item2, sizeof g_set_item2);
     append_frame(PROP_SET_ITEM3, g_set_item3, sizeof g_set_item3);
@@ -358,10 +367,23 @@ static ssize_t cfcp_plugin_read(void *vctx, void *buf, size_t count) {
     if (ctx->poison) { errno = EAGAIN; return -1; }
     if (ctx->netlink) {
         /* Blocking netlink RX: pace frames like real kernel delivery so rxMsg
-           does not spin at 100% CPU on the single-core guest. */
-        struct timespec ts = {0, 15 * 1000 * 1000};
+           does not spin at 100% CPU on the single-core guest.
+         *
+         * 16 帧流原来 15ms/帧 = ~240ms 才轮到一次 indicator_lamp，转向灯
+         * 350ms 半周期被混叠采样成不规则闪烁（看起来频率不对）。改为 3ms/帧
+         * (~51ms/cycle，且中途补发一帧 indicator_lamp) 且最多 20ms 重建快照；QT 侧 50ms poll 即可稳定看到 350ms
+         * 半周期，不再把模拟器采样问题当成固件问题。 */
+        struct timespec ts = {0, 3 * 1000 * 1000};
         nanosleep(&ts, NULL);
-        build_stream();
+        static uint64_t s_nl_last_build_ms;
+        static unsigned s_nl_seen_gen;
+        uint64_t now = mono_ms();
+        unsigned gen = __sync_add_and_fetch(&g_set_gen, 0);
+        if (g_stream_len == 0 || now - s_nl_last_build_ms >= 20 || gen != s_nl_seen_gen) {
+            build_stream();
+            s_nl_last_build_ms = now;
+            s_nl_seen_gen = gen;
+        }
         /* Return one complete CFCP frame per read (kernel netlink datagram semantics). */
         unsigned nframes = 0, scan = 0;
         while (scan + 4 <= g_stream_len) {
@@ -430,16 +452,19 @@ static uint8_t cfcp_checksum(const unsigned char *buf, size_t len) {
 }
 
 static void cfcp_record_set_item(unsigned prop, const unsigned char *pl, unsigned blen) {
-    if (prop == PROP_SET_ITEM1 && blen <= sizeof g_set_item1) memcpy(g_set_item1, pl, blen);
+    int touched = 0;
+    if (prop == PROP_SET_ITEM1 && blen <= sizeof g_set_item1) { memcpy(g_set_item1, pl, blen); touched = 1; }
     else if (prop == PROP_SET_ITEM2 && blen <= sizeof g_set_item2) {
         memcpy(g_set_item2, pl, blen);
+        touched = 1;
         if (blen >= 2 && g_host) {
             g_host->signal_set("cfcp.tcs_cmd", (double)(g_set_item2[1] ? 1 : 0));
         }
     }
-    else if (prop == PROP_SET_ITEM3 && blen <= sizeof g_set_item3) memcpy(g_set_item3, pl, blen);
-    else if (prop == PROP_SET_ITEM4 && blen <= sizeof g_set_item4) memcpy(g_set_item4, pl, blen);
-    else if (prop == PROP_SET_ITEM6 && blen <= sizeof g_set_item6) memcpy(g_set_item6, pl, blen);
+    else if (prop == PROP_SET_ITEM3 && blen <= sizeof g_set_item3) { memcpy(g_set_item3, pl, blen); touched = 1; }
+    else if (prop == PROP_SET_ITEM4 && blen <= sizeof g_set_item4) { memcpy(g_set_item4, pl, blen); touched = 1; }
+    else if (prop == PROP_SET_ITEM6 && blen <= sizeof g_set_item6) { memcpy(g_set_item6, pl, blen); touched = 1; }
+    if (touched) __sync_add_and_fetch(&g_set_gen, 1);
 }
 
 /* 通过 pipe 写入验证用户指针前 n 字节可读：成功即说明 copy_from_user 能成功；EFAULT 对应
