@@ -122,6 +122,20 @@ extension AppDelegate {
     ///   Launcher 的 BaseWidget::app_key_ota 收到后再启动 p2ptoolserver。
     ///   这里在 SET 按下满 10s 时补发一次 KEY_OTA（不影响 5s 就触发的自定义固件），
     ///   随后自动发一次 wifi_p2p.connect 触发器（原厂 p2ptoolserver 还要等手机 Wi-Fi P2P 连上才监听 10086）。
+    /// 关机/重开/复位时取消组合键所有延迟任务（尤其是 10s OTA 键后的 2.5s wifi_p2p connect 触发器），
+    /// 避免旧回调落到下一轮开机（或误连到新启动的 p2ptoolserver）。
+    func cancelRescueCombo() {
+        rescueComboHeld = false
+        rescueComboSetDownSent = false
+        rescueComboOtaSent = false
+        rescueComboGen &+= 1
+        rescueComboSetDownWork?.cancel(); rescueComboSetDownWork = nil
+        rescueComboReleaseWork?.cancel(); rescueComboReleaseWork = nil
+        rescueComboOtaWork?.cancel(); rescueComboOtaWork = nil
+        rescueComboP2pWork?.cancel(); rescueComboP2pWork = nil
+        rescueComboButton?.setOn(false)
+    }
+
     func rescueComboDown() {
         guard !rescueComboHeld else { return }
         rescueComboHeld = true

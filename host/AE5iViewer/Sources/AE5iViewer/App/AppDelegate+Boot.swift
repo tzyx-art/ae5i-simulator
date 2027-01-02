@@ -49,6 +49,7 @@ extension AppDelegate {
     }
 
     func resetForNewBoot() {
+        cancelRescueCombo()
         streaming = false; shownEver = false; busy = false; previewActive = false
         previewLastIndex = -1; splashGrabbed = false; launcherDead = false
         /* 上一轮（可能是毒固件）的 Launcher 崩溃统计不能带进新一轮开机 */
@@ -124,6 +125,7 @@ extension AppDelegate {
     }
 
     func stopClicked() {
+        cancelRescueCombo()
         control.stop()
         vnc.stop()
         vncReady = false
@@ -266,6 +268,8 @@ extension AppDelegate {
                 }
             } catch {
                 self.vlog("virtual bootloader: rejected \(filename): \(error.localizedDescription)")
+                // 损坏/校验不过的包不能留在 userdata，否则下次 persist.sys.upgrade=yes 会重复触发刷写
+                try? FileManager.default.removeItem(at: packURL)
                 DispatchQueue.main.async {
                     self.otaFlashing = false
                     self.statusLabel?.stringValue = "虚拟 Bootloader 拒绝升级包：\(error.localizedDescription)（保留旧固件并重启）"

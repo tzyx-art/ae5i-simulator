@@ -6,9 +6,11 @@
  *  1) 拦截 open/open64/openat 打开 "/dev/cfmoto_cfcp"，返回 /dev/null fd 并记录。
  *  2) 拦截 ioctl(fd, 0x4544, frame)：校验帧头 FE 5A AA A5、帧尾 A5 55 5A 与
  *     校验和 ~sum(frame[4..15])，校验通过后原子写入 /tmp/sp/ota.trigger 通知 Host 虚拟 Bootloader。
- *  3) 拦截 __system_property_set("persist.sys.upgrade", "yes")：若存在
- *     /media/flash/userdata/GEMINI_PACK.BIN，则同样写入 /tmp/sp/ota.trigger
- *     （兼容静态链接的 zlink-rescue 通过 /usr/local/bin/setprop 触发的兜底路径）。
+ *     只有真正通过校验的 ioctl(0x4544) 才会触发——不再监听
+ *     __system_property_set("persist.sys.upgrade","yes") 提前触发：否则
+ *     setprop 子进程一执行就把虚拟 Bootloader 切包重启，zlink-flash-trigger /
+ *     cfmoto_P2p_server 的 sleep(3) + fc 帧头 / 校验和 / open 失败全部被掩盖。
+ *     （Launcher 内走 CFCP 插件的 0x4544 触发不受影响；非 Launcher 路径靠本钩子。）
  *
  * 禁止使用 fstat，保持 ARMv7 glibc <= 2.30 兼容。
  */
@@ -31,7 +33,35 @@
 #define OTA_TRIGGER_TMP  "/tmp/sp/ota.trigger.tmp"
 #define PACK_PATH        "/media/flash/userdata/GEMINI_PACK.BIN"
 
-static int g_cfcp_fd = -1;
+/* 可能同时存在多个 /dev/cfmoto_cfcp fd（例如嵌套 open 或忘了 close）；用固定表跟踪，
+ * 避免单全局 fd 被后一次 open 覆盖导致前一个 fd 的 ioctl 被转发给真实内核而失败。 */
+#define MAX_CFCP_FDS 8
+static int g_cfcp_fds[MAX_CFCP_FDS] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+static int g_cfcp_fd_rr = 0;
+
+static int is_cfcp_fd(int fd) {
+    for (int i = 0; i < MAX_CFCP_FDS; ++i) {
+        if (g_cfcp_fds[i] == fd) return 1;
+    }
+    return 0;
+}
+
+static void remember_cfcp_fd(int fd) {
+    if (fd < 0) return;
+    for (int i = 0; i < MAX_CFCP_FDS; ++i) {
+        if (g_cfcp_fds[i] == fd) return;
+    }
+    for (int i = 0; i < MAX_CFCP_FDS; ++i) {
+        if (g_cfcp_fds[i] < 0) { g_cfcp_fds[i] = fd; return; }
+    }
+    g_cfcp_fds[g_cfcp_fd_rr++ % MAX_CFCP_FDS] = fd;
+}
+
+static void forget_cfcp_fd(int fd) {
+    for (int i = 0; i < MAX_CFCP_FDS; ++i) {
+        if (g_cfcp_fds[i] == fd) g_cfcp_fds[i] = -1;
+    }
+}
 
 static void hook_log(const char *msg) {
     long cfd = syscall(SYS_openat, AT_FDCWD, "/dev/console", O_WRONLY | O_NOCTTY, 0);
@@ -78,7 +108,7 @@ static int open_virtual_cfcp(void) {
     if (!real_openat) real_openat = dlsym(RTLD_NEXT, "openat");
     int fd = real_openat ? real_openat(AT_FDCWD, "/dev/null", O_RDWR | O_CLOEXEC, 0)
                          : (int)syscall(SYS_openat, AT_FDCWD, "/dev/null", O_RDWR | O_CLOEXEC, 0);
-    if (fd >= 0) g_cfcp_fd = fd;
+    if (fd >= 0) remember_cfcp_fd(fd);
     return fd;
 }
 
@@ -128,7 +158,7 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
 }
 
 int close(int fd) {
-    if (fd >= 0 && fd == g_cfcp_fd) g_cfcp_fd = -1;
+    if (fd >= 0) forget_cfcp_fd(fd);
     static int (*real_close)(int) = NULL;
     if (!real_close) real_close = dlsym(RTLD_NEXT, "close");
     return real_close ? real_close(fd) : (int)syscall(SYS_close, fd);
@@ -140,7 +170,7 @@ int ioctl(int fd, unsigned long request, ...) {
     void *arg = va_arg(ap, void *);
     va_end(ap);
 
-    if (fd >= 0 && fd == g_cfcp_fd) {
+    if (fd >= 0 && is_cfcp_fd(fd)) {
         if (request == IOCTL_CFCP_UPGRADE) {
             const uint8_t *fp = (const uint8_t *)arg;
             /* 原厂驱动先 copy_from_user：NULL/野指针/不可读 → -EFAULT（不能直接解引用） */
@@ -172,17 +202,4 @@ int ioctl(int fd, unsigned long request, ...) {
     if (!real_ioctl) real_ioctl = dlsym(RTLD_NEXT, "ioctl");
     if (!real_ioctl) { errno = ENOSYS; return -1; }
     return real_ioctl(fd, request, arg);
-}
-
-int __system_property_set(const char *key, const char *value) {
-    static int (*real_set)(const char *, const char *) = NULL;
-    if (!real_set) real_set = dlsym(RTLD_NEXT, "__system_property_set");
-    int rc = real_set ? real_set(key, value) : 0;
-    if (key && value && strcmp(key, "persist.sys.upgrade") == 0 && strcmp(value, "yes") == 0) {
-        if (access(PACK_PATH, R_OK) == 0) {
-            hook_log("[ota-hook] persist.sys.upgrade=yes with GEMINI_PACK.BIN -> writing /tmp/sp/ota.trigger\n");
-            write_ota_trigger("GEMINI_PACK.BIN");
-        }
-    }
-    return rc;
 }
